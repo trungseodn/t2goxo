@@ -168,20 +168,28 @@ export class ZTTeamImageController {
       }
       baseWhere = { page_id: p.id };
     } else {
-      baseWhere = {
-        OR: [
-          {
-            page: {
-              fb_account: {
-                owner_user_id: req.user.sub,
+      const isAdmin = req.user?.role === 'ADMIN' || (req.user?.sub
+        ? (await this.prisma.ztteam_users.findUnique({ where: { id: req.user.sub }, select: { role: true } }))?.role === 'ADMIN'
+        : false);
+
+      if (isAdmin) {
+        baseWhere = {};
+      } else {
+        baseWhere = {
+          OR: [
+            {
+              page: {
+                fb_account: {
+                  owner_user_id: req.user.sub,
+                },
               },
             },
-          },
-          {
-            page_id: null,
-          },
-        ],
-      };
+            {
+              page_id: null,
+            },
+          ],
+        };
+      }
     }
 
     /** Điều kiện where cho danh sách hiển thị */

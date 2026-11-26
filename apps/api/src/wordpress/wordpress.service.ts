@@ -104,6 +104,15 @@ export class ZTTeamWordpressService {
     return true;
   }
 
+  private async ztteam_isAdmin(userId?: string): Promise<boolean> {
+    if (!userId) return false;
+    const caller = await this.prisma.ztteam_users.findUnique({
+      where: { id: userId },
+      select: { role: true }
+    });
+    return caller?.role === 'ADMIN';
+  }
+
   async ztteam_createTargetSite(userId: string, data: { wpUrl: string; wpUsername: string; wpAppPassword: string; isManual?: boolean; ga4PropertyId?: string }) {
     await this.ztteam_testConnection(data.wpUrl, data.wpUsername, data.wpAppPassword);
 
@@ -121,6 +130,14 @@ export class ZTTeamWordpressService {
   }
 
   async ztteam_updateTargetSite(userId: string, siteId: string, data: { wpUrl: string; wpUsername: string; wpAppPassword?: string; isManual?: boolean; ga4PropertyId?: string }) {
+    const isAdmin = await this.ztteam_isAdmin(userId);
+    const existingSite = await this.prisma.ztteam_target_sites.findFirst({
+      where: { id: siteId, ...(isAdmin ? {} : { owner_user_id: userId }) }
+    });
+    if (!existingSite) {
+      throw new HttpException('Website WordPress không tồn tại hoặc bạn không có quyền', HttpStatus.NOT_FOUND);
+    }
+
     if (data.wpAppPassword) {
       await this.ztteam_testConnection(data.wpUrl, data.wpUsername, data.wpAppPassword);
     }
@@ -143,15 +160,16 @@ export class ZTTeamWordpressService {
     }
 
     return this.prisma.ztteam_target_sites.update({
-      where: { id: siteId, owner_user_id: userId },
+      where: { id: siteId },
       data: updateData
     });
   }
 
   /** ZTTeam: Bật / Tắt nhanh chế độ Đăng Thủ Công cho Website WordPress đích */
   async ztteam_toggleSiteManual(userId: string, siteId: string, isManual: boolean) {
+    const isAdmin = await this.ztteam_isAdmin(userId);
     const site = await this.prisma.ztteam_target_sites.findFirst({
-      where: { id: siteId, owner_user_id: userId }
+      where: { id: siteId, ...(isAdmin ? {} : { owner_user_id: userId }) }
     });
 
     if (!site) {
@@ -165,8 +183,9 @@ export class ZTTeamWordpressService {
   }
 
   async ztteam_getTargetSites(userId: string) {
+    const isAdmin = await this.ztteam_isAdmin(userId);
     return this.prisma.ztteam_target_sites.findMany({
-      where: { owner_user_id: userId },
+      where: isAdmin ? {} : { owner_user_id: userId },
       select: {
         id: true,
         wp_url: true,
@@ -183,8 +202,9 @@ export class ZTTeamWordpressService {
   }
 
   async ztteam_deleteTargetSite(userId: string, siteId: string) {
+    const isAdmin = await this.ztteam_isAdmin(userId);
     return this.prisma.ztteam_target_sites.deleteMany({
-      where: { id: siteId, owner_user_id: userId }
+      where: { id: siteId, ...(isAdmin ? {} : { owner_user_id: userId }) }
     });
   }
 

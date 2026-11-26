@@ -84,6 +84,8 @@ declare global {
   }
 }
 
+let ztteam_fetchPagesInFlight: Promise<void> | null = null;
+
 export const useZTTeamFacebookStore = create<ZTTeamFacebookState>((set, get) => ({
   isConnected: false,
   fbAccountId: null,
@@ -112,18 +114,28 @@ export const useZTTeamFacebookStore = create<ZTTeamFacebookState>((set, get) => 
   },
 
   ztteam_fetchPagesFromDB: async () => {
-    set({ isLoading: true, error: null });
-    try {
-      const response = await api.get('/facebook/pages');
-      const pages = response.data;
-      if (pages.length > 0) {
-        set({ pages, isConnected: true, isLoading: false });
-      } else {
-        set({ pages: [], isLoading: false });
-      }
-    } catch (error: any) {
-      set({ error: error.response?.data?.message || 'Failed to fetch pages from database', isLoading: false });
+    if (ztteam_fetchPagesInFlight) {
+      return ztteam_fetchPagesInFlight;
     }
+
+    ztteam_fetchPagesInFlight = (async () => {
+      set({ isLoading: true, error: null });
+      try {
+        const response = await api.get('/facebook/pages');
+        const pages = response.data;
+        if (pages.length > 0) {
+          set({ pages, isConnected: true, isLoading: false });
+        } else {
+          set({ pages: [], isLoading: false });
+        }
+      } catch (error: any) {
+        set({ error: error.response?.data?.message || 'Failed to fetch pages from database', isLoading: false });
+      } finally {
+        ztteam_fetchPagesInFlight = null;
+      }
+    })();
+
+    return ztteam_fetchPagesInFlight;
   },
 
   ztteam_loginWithFacebook: async () => {

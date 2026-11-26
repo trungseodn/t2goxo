@@ -1368,11 +1368,19 @@ export default function FacebookPages() {
         {/** Bố cục Grid Card đa cột (Desktop & Mobile) */}
         <div className="p-4 sm:p-5">
           {currentTabPages.length === 0 ? (
-            <div className="py-16 text-center text-fb-text-muted">
-              <span className="material-symbols-outlined text-5xl mb-2 opacity-40">inbox</span>
-              <p className="font-bold text-base text-fb-text">Không có Fanpage nào</p>
-              <p className="text-xs text-fb-text-muted mt-1">Fanpage được kết nối sẽ hiển thị tại đây.</p>
-            </div>
+            isLoading ? (
+              <div className="py-16 text-center text-fb-text-muted">
+                <span className="material-symbols-outlined text-4xl mb-3 animate-spin text-fb-primary">sync</span>
+                <p className="font-bold text-base text-fb-text">Đang tải danh sách Fanpage...</p>
+                <p className="text-xs text-fb-text-muted mt-1">Vui lòng chờ trong giây lát.</p>
+              </div>
+            ) : (
+              <div className="py-16 text-center text-fb-text-muted">
+                <span className="material-symbols-outlined text-5xl mb-2 opacity-40">inbox</span>
+                <p className="font-bold text-base text-fb-text">Không có Fanpage nào</p>
+                <p className="text-xs text-fb-text-muted mt-1">Fanpage được kết nối sẽ hiển thị tại đây.</p>
+              </div>
+            )
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
               {currentTabPages.map(page => (
