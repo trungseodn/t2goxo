@@ -939,7 +939,7 @@ export class ZTTeamHookVideoService {
           throw new Error('Lỗi Puppeteer: File text_story_frame.png không được tạo thành công.');
         }
 
-        const preferredBgm = options?.bgmFilename || imageRecord.page?.default_bgm || 'kiss_of_spring.mp4';
+        const preferredBgm = options?.bgmFilename || imageRecord.page?.default_bgm;
         const audioPath = this.bgmService.ztteam_resolveBgmPath(preferredBgm);
 
         const videosDir = ztteam_getVideosPath();
