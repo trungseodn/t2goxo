@@ -103,6 +103,521 @@ export class ZTTeamFetcherService {
   }
 
   /**
+   * ZTTeam: Giải mã các HTML entities phổ biến trong tiêu đề (&#8211;, &#8217;, &amp;, &ndash;...)
+   */
+  ztteam_decodeHtmlEntities(text: string): string {
+    if (!text) return '';
+    const namedEntities: Record<string, string> = {
+      amp: '&',
+      lt: '<',
+      gt: '>',
+      quot: '"',
+      apos: "'",
+      nbsp: ' ',
+      ndash: '–',
+      mdash: '—',
+      lsquo: '‘',
+      rsquo: '’',
+      ldquo: '“',
+      rdquo: '”',
+      hellip: '…',
+      bull: '•',
+      middot: '·',
+      raquo: '»',
+      laquo: '«',
+      rsaquo: '›',
+      lsaquo: '‹',
+    };
+
+    const decodePass = (input: string) =>
+      input.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, entity) => {
+        if (entity.startsWith('#x') || entity.startsWith('#X')) {
+          const cp = parseInt(entity.slice(2), 16);
+          return !Number.isNaN(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+        }
+        if (entity.startsWith('#')) {
+          const cp = parseInt(entity.slice(1), 10);
+          return !Number.isNaN(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+        }
+        return namedEntities[entity.toLowerCase()] ?? full;
+      });
+
+    const pass1 = decodePass(text);
+    return pass1 !== text ? decodePass(pass1) : pass1;
+  }
+
+  /**
+   * ZTTeam: Thu thập tên thương hiệu website từ meta tags, header/logo và JSON-LD Schema
+   */
+  private ztteam_extractBrandMetadata($: any): {
+    siteName: string | null;
+    extraBrandNames: string[];
+    jsonLdHeadline: string | null;
+  } {
+    const ogSiteName = $('meta[property="og:site_name"]').attr('content')?.trim() || null;
+    const extraSet = new Set<string>();
+    const addBrand = (val?: string | null) => {
+      if (!val) return;
+      const decoded = this.ztteam_decodeHtmlEntities(String(val)).replace(/^@/, '').trim();
+      if (decoded.length >= 2 && decoded.length <= 60) {
+        extraSet.add(decoded);
+      }
+    };
+
+    addBrand(ogSiteName);
+    addBrand($('meta[name="application-name"]').attr('content'));
+    addBrand($('meta[name="twitter:site"]').attr('content'));
+
+    const siteTitleText = $('.site-title, #site-title, .navbar-brand, header .logo, .site-logo')
+      .first()
+      .text()
+      ?.trim()
+      .replace(/\s+/g, ' ');
+    if (siteTitleText && siteTitleText.length >= 2 && siteTitleText.length <= 45) {
+      addBrand(siteTitleText);
+    }
+
+    let jsonLdHeadline: string | null = null;
+    $('script[type="application/ld+json"]').each((_: number, el: any) => {
+      try {
+        const rawJson = $(el).html();
+        if (!rawJson) return;
+        const parsed = JSON.parse(rawJson);
+        const queue: any[] = Array.isArray(parsed) ? [...parsed] : [parsed];
+        let visited = 0;
+
+        while (queue.length > 0 && visited < 40) {
+          const node = queue.shift();
+          visited++;
+          if (!node || typeof node !== 'object') continue;
+
+          if (Array.isArray(node['@graph'])) {
+            queue.push(...node['@graph']);
+          }
+
+          const nodeType = Array.isArray(node['@type']) ? node['@type'].join(' ') : String(node['@type'] || '');
+          if (node.publisher?.name) addBrand(node.publisher.name);
+          if (node.isPartOf?.name) addBrand(node.isPartOf.name);
+          if (/WebSite|Organization/i.test(nodeType) && typeof node.name === 'string') {
+            addBrand(node.name);
+          }
+          if (!jsonLdHeadline && /Article|NewsArticle|BlogPosting|Story/i.test(nodeType) && typeof node.headline === 'string') {
+            jsonLdHeadline = this.ztteam_decodeHtmlEntities(node.headline).trim();
+          }
+        }
+      } catch {
+        /** Ignore malformed JSON-LD blocks */
+      }
+    });
+
+    return {
+      siteName: ogSiteName ? this.ztteam_decodeHtmlEntities(ogSiteName).trim() : null,
+      extraBrandNames: Array.from(extraSet),
+      jsonLdHeadline,
+    };
+  }
+
+  /**
+   * ZTTeam: Ưu tiên trích xuất thẻ H1 tiêu đề bài viết thực sự, tránh lấy nhầm H1 logo/tên website ở header
+   */
+  private ztteam_extractArticleHeading($: any): string {
+    const isLogoOrSiteHeaderH1 = (el: any): boolean => {
+      const $el = $(el);
+      const cls = ($el.attr('class') || '').toLowerCase();
+      const id = ($el.attr('id') || '').toLowerCase();
+      if (
+        cls.includes('site-title') ||
+        cls.includes('site-name') ||
+        cls.includes('logo') ||
+        cls.includes('brand') ||
+        id.includes('site-title') ||
+        id.includes('site-name') ||
+        id.includes('logo')
+      ) {
+        return true;
+      }
+      if ($el.closest('nav, .site-header, #masthead, #site-header').length > 0) {
+        return true;
+      }
+      if (
+        $el.closest('header').length > 0 &&
+        $el.closest('article, main, .entry-header, .post-header, .article-header, .single-header').length === 0
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const preferredSelectors = [
+      'article h1',
+      'h1.entry-title',
+      'h1.post-title',
+      'h1.article-title',
+      'h1.story-title',
+      'main h1',
+      'h1',
+    ];
+
+    for (const sel of preferredSelectors) {
+      let found = '';
+      $(sel).each((_: number, el: any) => {
+        if (found) return;
+        if (!isLogoOrSiteHeaderH1(el)) {
+          const txt = $(el).text().trim().replace(/\s+/g, ' ');
+          if (txt.length >= 10) {
+            found = txt;
+          }
+        }
+      });
+      if (found) return found;
+    }
+
+    return '';
+  }
+
+  /**
+   * ZTTeam: Tự động loại bỏ tên thương hiệu / tên miền website nguồn dính ở đầu hoặc cuối tiêu đề bài viết cào về,
+   * đồng thời bảo toàn tuyệt đối các thành phần hợp lệ của câu chuyện (VD: "Chapter 1", "— AITA?", "— Then He Did the Unthinkable").
+   */
+  ztteam_cleanCrawledTitle(
+    rawTitle: string,
+    options?: { url?: string; siteName?: string | null; extraBrandNames?: Array<string | null | undefined> },
+  ): string {
+    if (!rawTitle) return '';
+    let title = this.ztteam_decodeHtmlEntities(rawTitle)
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+
+    if (!title) return '';
+
+    const tldPattern =
+      /\.(?:com|net|org|info|biz|vn|online|fun|pro|co|io|us|uk|me|tv|xyz|site|club|top|blog|news|app|live|ai|world|life|vip|cc|to|store|media|press)$/i;
+
+    const collapseKey = (str: string): string =>
+      this.ztteam_decodeHtmlEntities(str || '')
+        .toLowerCase()
+        .normalize('NFKC')
+        .replace(/[^\p{L}\p{N}]/gu, '');
+
+    const stripTld = (str: string): string => str.trim().replace(tldPattern, '');
+
+    const isExplicitDomain = (seg: string): boolean => {
+      const s = seg.trim();
+      if (!s || /[?!]$/.test(s) || /\s/.test(s)) return false;
+      return /^(?:https?:\/\/)?(?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{2,}){0,2}\.(?:com|net|org|info|biz|vn|online|fun|pro|co|io|us|uk|me|tv|xyz|site|club|top|blog|news|app|live|ai|world|life|vip|cc|to|store|media|press)\/?$/i.test(
+        s,
+      );
+    };
+
+    const genericHostLabels = new Set([
+      'www', 'm', 'amp', 'mobile', 'blog', 'news', 'story', 'stories', 'book', 'books',
+      'read', 'tales', 'wife', 'legend', 'home', 'post', 'posts', 'article', 'articles',
+      'app', 'api', 'cdn', 'static', 'web', 'site', 'shop', 'store', 'en', 'us', 'vi', 'vn',
+    ]);
+    const twoPartSecondLevel = new Set(['co', 'com', 'net', 'org', 'edu', 'gov', 'ac']);
+    const genericSiteParts = new Set([
+      'home', 'news', 'blog', 'story', 'stories', 'free stories', 'best stories',
+      'daily stories', 'official', 'official site', 'official website', 'unknown',
+    ]);
+
+    const knownCollapsedBrands = new Set<string>();
+    const addKnownBrand = (candidate?: string | null) => {
+      if (!candidate) return;
+      const cleaned = this.ztteam_decodeHtmlEntities(String(candidate))
+        .replace(/^@/, '')
+        .replace(/^www\./i, '')
+        .trim();
+      if (cleaned.length < 2 || cleaned.length > 60) return;
+      if (genericSiteParts.has(cleaned.toLowerCase())) return;
+
+      const key = collapseKey(cleaned);
+      const keyNoTld = collapseKey(stripTld(cleaned));
+      if (key.length >= 3 && !genericHostLabels.has(key)) knownCollapsedBrands.add(key);
+      if (keyNoTld.length >= 3 && !genericHostLabels.has(keyNoTld)) knownCollapsedBrands.add(keyNoTld);
+
+      const splitParts = cleaned.split(/\s*(?:[-–—|•·»›:]|\s-\s)\s*/).filter(Boolean);
+      if (splitParts.length > 1) {
+        for (const part of splitParts) {
+          const pClean = part.trim();
+          if (pClean.length >= 3 && !genericSiteParts.has(pClean.toLowerCase())) {
+            const pKey = collapseKey(pClean);
+            if (pKey.length >= 3 && !genericHostLabels.has(pKey)) {
+              knownCollapsedBrands.add(pKey);
+            }
+          }
+        }
+      }
+    };
+
+    addKnownBrand(options?.siteName);
+    if (Array.isArray(options?.extraBrandNames)) {
+      for (const b of options.extraBrandNames) {
+        addKnownBrand(b);
+      }
+    }
+
+    if (options?.url) {
+      try {
+        const hostname = new URL(options.url).hostname.toLowerCase().replace(/^www\./, '');
+        const fullHostKey = collapseKey(hostname);
+        if (fullHostKey.length >= 4) knownCollapsedBrands.add(fullHostKey);
+
+        const labels = hostname.split('.').filter(Boolean);
+        if (labels.length >= 2) {
+          let nonTldCount = labels.length - 1;
+          if (
+            labels.length >= 3 &&
+            labels[labels.length - 1].length === 2 &&
+            twoPartSecondLevel.has(labels[labels.length - 2])
+          ) {
+            nonTldCount = labels.length - 2;
+          }
+          const nonTldLabels = labels.slice(0, Math.max(1, nonTldCount));
+          for (const lbl of nonTldLabels) {
+            if (lbl.length >= 4 && !genericHostLabels.has(lbl)) {
+              const lblKey = collapseKey(lbl);
+              if (lblKey.length >= 4) knownCollapsedBrands.add(lblKey);
+            }
+          }
+          if (nonTldLabels.length >= 2) {
+            const joinedKey = collapseKey(nonTldLabels.join(''));
+            if (joinedKey.length >= 5) knownCollapsedBrands.add(joinedKey);
+          }
+        }
+      } catch {
+        /** Ignore invalid URL */
+      }
+    }
+
+    const siteSuffixWords = new Set([
+      'news', 'blog', 'story', 'stories', 'official', 'website', 'site', 'media', 'daily',
+      'online', 'network', 'magazine', 'press', 'post', 'times', 'channel', 'tv', 'hub',
+      'club', 'app', 'portal', 'community', 'com', 'net', 'org', 'free', 'best', 'latest',
+    ]);
+
+    const matchesKnownBrand = (rawSeg: string): boolean => {
+      let s = rawSeg.replace(/^[\s"'“”‘’«»]+|[\s"'“”‘’«»]+$/g, '').trim();
+      if (!s || /[?!]$/.test(s)) return false;
+
+      const viaMatch = s.match(/^(?:via|by|on|at|from|source|read(?:\s+more)?(?:\s+(?:on|at|from))?)\s*[:\-]?\s+(.+)$/i);
+      if (viaMatch && viaMatch[1]) {
+        const inner = viaMatch[1].trim();
+        if (isExplicitDomain(inner)) return true;
+        s = inner;
+      }
+
+      if (isExplicitDomain(s)) return true;
+
+      const key = collapseKey(s);
+      const keyNoTld = collapseKey(stripTld(s));
+      if (
+        (key.length >= 3 && knownCollapsedBrands.has(key)) ||
+        (keyNoTld.length >= 3 && knownCollapsedBrands.has(keyNoTld))
+      ) {
+        return true;
+      }
+
+      // Check "<KnownBrand> <GenericSiteWord>" (1-4 words) or "<KnownBrand> - <GenericSiteTagline>"
+      const subParts = s.split(/\s+[-–—|•·:]\s+/).map((p) => p.trim()).filter(Boolean);
+      if (subParts.length === 2) {
+        const firstKey = collapseKey(stripTld(subParts[0]));
+        const secondWords = subParts[1].toLowerCase().split(/\s+/).filter(Boolean);
+        if (
+          firstKey.length >= 4 &&
+          knownCollapsedBrands.has(firstKey) &&
+          secondWords.length <= 4 &&
+          secondWords.every((w) => siteSuffixWords.has(w))
+        ) {
+          return true;
+        }
+      }
+
+      const words = s.split(/\s+/).filter(Boolean);
+      if (words.length >= 2 && words.length <= 4) {
+        for (let splitAt = 1; splitAt < words.length; splitAt++) {
+          const headKey = collapseKey(stripTld(words.slice(0, splitAt).join(' ')));
+          const tailWords = words.slice(splitAt).map((w) => w.toLowerCase().replace(/[^a-z]/g, ''));
+          if (
+            headKey.length >= 4 &&
+            knownCollapsedBrands.has(headKey) &&
+            tailWords.every((w) => siteSuffixWords.has(w))
+          ) {
+            return true;
+          }
+        }
+        const firstWordClean = words[0].toLowerCase().replace(/[^a-z]/g, '');
+        const tailKey = collapseKey(stripTld(words.slice(1).join(' ')));
+        if (siteSuffixWords.has(firstWordClean) && tailKey.length >= 4 && knownCollapsedBrands.has(tailKey)) {
+          return true;
+        }
+      }
+
+      return false;
+    };
+
+    const structuralExclusion =
+      /^(?:chapter|part|episode|ep\.?|book|vol\.?|volume|season|update|edit|epilogue|prologue|finale|ending|the end|aita|tifu)\b/i;
+
+    const allCapsStoryWordExclusion = new Set([
+      'AITA', 'TIFU', 'AMA', 'PSA', 'SOS', 'DNA', 'FBI', 'CIA', 'SWAT', 'NYPD', 'CEO', 'CFO',
+      'ICU', 'USA', 'UK', 'NYC', 'VIP', 'RIP', 'OMG', 'WTF', 'LOL', 'POV', 'ASAP', 'TRUE',
+      'FALSE', 'UPDATE', 'EDIT', 'SOLVED', 'WARNING', 'BREAKING', 'EXCLUSIVE', 'PART', 'CHAPTER',
+      'EPILOGUE', 'PROLOGUE', 'FINALE', 'ENDING', 'ADULT', 'NSFW', 'SPOILER', 'REPOST',
+      'ORIGINAL', 'VERIFIED', 'CONFIRMED', 'SHOCKING', 'HEARTBREAKING', 'HEARTBROKEN',
+      'UNBELIEVABLE', 'KARMA', 'REVENGE', 'DIVORCE', 'BETRAYAL', 'JUSTICE', 'MIRACLE',
+      'SECRET', 'TRUTH', 'ALONE', 'FOREVER', 'NEVER', 'TODAY', 'LIES', 'DEAD', 'GONE',
+    ]);
+
+    const narrativeStopWords = new Set([
+      'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with',
+      'is', 'was', 'were', 'are', 'be', 'did', 'had', 'has', 'have', 'she', 'he', 'they',
+      'i', 'my', 'me', 'we', 'you', 'your', 'his', 'her', 'their', 'then', 'when', 'while',
+      'why', 'how', 'who', 'what', 'that', 'this', 'until', 'after', 'before', 'not', 'no',
+      'never', 'told', 'said', 'asked', 'left', 'died', 'broke', 'found', 'knew',
+    ]);
+
+    const isMostlyAllCaps = (str: string): boolean => {
+      const letters = str.replace(/[^a-zA-Z]/g, '');
+      if (letters.length < 6) return false;
+      const upper = letters.replace(/[^A-Z]/g, '');
+      return upper.length / letters.length >= 0.85;
+    };
+
+    const isUnknownBrandSuffix = (seg: string, separator: string, remainingLeft: string): boolean => {
+      const s = seg.replace(/^[\s"'“”‘’«»]+|[\s"'“”‘’«»]+$/g, '').trim();
+      if (!s || s.length > 40 || /[?!]$/.test(s)) return false;
+      if (structuralExclusion.test(s)) return false;
+      if (isExplicitDomain(s)) return true;
+
+      if (separator === '|') {
+        const words = s.split(/\s+/).filter(Boolean);
+        if (words.length >= 1 && words.length <= 4) {
+          const hasNarrativeStopWord = words.some((w) =>
+            narrativeStopWords.has(w.toLowerCase().replace(/[^a-z]/g, '')),
+          );
+          const allWordsTitleOrUpper = words.every(
+            (w) => /^[A-Z0-9]/.test(w) || w === '&',
+          );
+          if (!hasNarrativeStopWord && allWordsTitleOrUpper) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      // Conservative single-token heuristic after dash/bullet when no known brand matched
+      if (!/\s/.test(s)) {
+        // Mixed letters + digits (e.g. Story221, News24)
+        if (/^(?:[A-Za-z]{3,20}\d{1,4}|\d{1,4}[A-Za-z]{3,20})$/.test(s)) {
+          return true;
+        }
+        // CamelCase brand word >= 7 chars (e.g. RealLifeDaily, StoryPulse)
+        if (s.length >= 7 && /^[A-Z][a-z]{2,}[A-Z][a-zA-Z0-9]{2,}$/.test(s)) {
+          return true;
+        }
+        // ALL-CAPS brand token >= 5 chars when main title isn't all-caps
+        if (
+          s.length >= 5 &&
+          /^[A-Z][A-Z0-9._-]{4,29}$/.test(s) &&
+          (s.match(/[A-Z]/g) || []).length >= 4 &&
+          !allCapsStoryWordExclusion.has(s.toUpperCase()) &&
+          !isMostlyAllCaps(remainingLeft)
+        ) {
+          return true;
+        }
+      }
+
+      return false;
+    };
+
+    const isValidRemainder = (candidate: string): boolean => {
+      const trimmed = candidate.trim();
+      if (trimmed.length < 8) return false;
+      const words = trimmed.split(/\s+/).filter(Boolean);
+      return words.length >= 2;
+    };
+
+    for (let pass = 0; pass < 3; pass++) {
+      let changed = false;
+
+      // 1. Trailing (...) or [...] brand/domain
+      const trailBracket = title.match(/^(.*?)\s*[\(\[]([^()\[\]]{2,55})[\)\]]\s*$/);
+      if (trailBracket) {
+        const left = trailBracket[1].trim();
+        const inner = trailBracket[2].trim();
+        if (isValidRemainder(left) && (matchesKnownBrand(inner) || isExplicitDomain(inner))) {
+          title = left;
+          changed = true;
+          continue;
+        }
+      }
+
+      // 2. Leading [...] or (...) brand/domain
+      const leadBracket = title.match(/^\s*[\[\(]([^()\[\]]{2,55})[\]\)]\s*(?:[:\-–—|•·»›]\s*)?(.+)$/);
+      if (leadBracket) {
+        const inner = leadBracket[1].trim();
+        const right = leadBracket[2].trim();
+        if (isValidRemainder(right) && (matchesKnownBrand(inner) || isExplicitDomain(inner))) {
+          title = right;
+          changed = true;
+          continue;
+        }
+      }
+
+      // 3. Trailing separator + brand segment (pipe can omit spaces; dash/bullet requires spaces around separator)
+      const pipeTrail = title.match(/^(.*?)\s*(\|)\s*([^|]{2,55})$/);
+      const dashTrail = title.match(/^(.*?)\s+([-–—•·»›]+)\s+([^\-–—•·»›|]{2,55})$/);
+
+      const trailMatch =
+        pipeTrail && dashTrail
+          ? pipeTrail[1].length >= dashTrail[1].length
+            ? pipeTrail
+            : dashTrail
+          : pipeTrail || dashTrail;
+
+      if (trailMatch) {
+        const left = trailMatch[1].trim();
+        const sep = trailMatch[2].trim();
+        const right = trailMatch[3].trim();
+        if (isValidRemainder(left) && (matchesKnownBrand(right) || isUnknownBrandSuffix(right, sep, left))) {
+          title = left;
+          changed = true;
+          continue;
+        }
+      }
+
+      // 3b. Handle compound trailing like "Title | Velnexz - Free Stories" or "Title - Velnexz | News"
+      const twoSegTrail = title.match(/^(.*?)(?:\s*\|\s*|\s+[-–—•·»›]+\s+)([^|]{2,40}(?:\s*\|\s*|\s+[-–—•·»›]+\s+)[^|]{2,30})$/);
+      if (twoSegTrail) {
+        const left = twoSegTrail[1].trim();
+        const rightCombined = twoSegTrail[2].trim();
+        if (isValidRemainder(left) && matchesKnownBrand(rightCombined)) {
+          title = left;
+          changed = true;
+          continue;
+        }
+      }
+
+      // 4. Leading separator segment (ONLY strip when explicitly matching known brand or domain)
+      const leadSep = title.match(/^([^\-:–—|•·»›]{2,55}?)\s*(?:\|\s*|[:\-–—•·»›]\s+)(.+)$/);
+      if (leadSep) {
+        const left = leadSep[1].trim();
+        const right = leadSep[2].trim();
+        if (isValidRemainder(right) && (matchesKnownBrand(left) || isExplicitDomain(left))) {
+          title = right;
+          changed = true;
+          continue;
+        }
+      }
+
+      if (!changed) break;
+    }
+
+    return title.trim();
+  }
+
+  /**
    * ZTTeam: Kiểm tra thông minh URL có phải là bài viết đơn lẻ (Single Story Article) thực sự hay không.
    * Hỗ trợ đầy đủ: slug SEO gạch nối, date permalink, Post ID số/query param, bài viết trong chuyên mục, v.v.
    * Loại trừ chính xác: Trang chủ, chuyên mục cấp đầu, trang tĩnh hệ thống, phân trang (pagination).
@@ -636,6 +1151,8 @@ export class ZTTeamFetcherService {
     const rawBody = await response.text();
     let text = rawBody;
     let title = '';
+    let proxySiteName: string | null = null;
+    const proxyExtraBrands: string[] = [];
     let featuredImage: string | null = null;
     const images: string[] = [];
 
@@ -646,7 +1163,14 @@ export class ZTTeamFetcherService {
         title = data.title || '';
         text = data.content || rawBody;
         const meta = data.metadata || {};
-        featuredImage = meta['og:image'] || meta['twitter:image'] || data.image || null;
+        proxySiteName = meta['og:site_name'] || meta['application-name'] || null;
+        if (meta['twitter:site']) {
+          proxyExtraBrands.push(String(meta['twitter:site']).replace(/^@/, ''));
+        }
+        const rawFeatured = meta['og:image'] || meta['twitter:image'] || data.image || null;
+        featuredImage = Array.isArray(rawFeatured)
+          ? (typeof rawFeatured[0] === 'string' ? rawFeatured[0] : null)
+          : (typeof rawFeatured === 'string' ? rawFeatured : null);
       }
     } catch (e) {
       /** Fallback nếu Jina trả về text plain thay vì JSON */
@@ -668,7 +1192,7 @@ export class ZTTeamFetcherService {
     }
 
     const isUnwantedCover = (u: string | null | undefined): boolean => {
-      if (!u) return true;
+      if (!u || typeof u !== 'string') return true;
       const lower = u.toLowerCase();
       return (
         lower.includes('collage') ||
@@ -694,10 +1218,15 @@ export class ZTTeamFetcherService {
 
     /** Clean markdown headers, audio player artifacts (00:00), ad text, and image markdown from text */
     const cleanContent = this.ztteam_cleanStoryContent(text);
-    const finalTitle = title || this.ztteam_extractDomain(url);
+    const cleanedTitle = this.ztteam_cleanCrawledTitle(title, {
+      url,
+      siteName: proxySiteName,
+      extraBrandNames: proxyExtraBrands,
+    });
+    const finalTitle = cleanedTitle || this.ztteam_extractDomain(url);
 
     /** ZTTeam Gatekeeper: Kiểm duyệt nội dung từ proxy trước khi trả về */
-    const validation = this.ztteam_validateStoryArticle(finalTitle, cleanContent);
+    const validation = this.ztteam_validateStoryArticle(finalTitle, cleanContent, { url });
     if (!validation.isValid) {
       throw new HttpException(`Không phải bài viết hợp lệ (${validation.reason})`, HttpStatus.BAD_REQUEST);
     }
@@ -717,7 +1246,7 @@ export class ZTTeamFetcherService {
       contentHtml: cleanContent,
       cleanHtmlWithImages,
       excerpt: cleanContent.substring(0, 200),
-      siteName: this.ztteam_extractDomain(url),
+      siteName: proxySiteName || this.ztteam_extractDomain(url),
       url,
     };
   }
@@ -1015,19 +1544,30 @@ export class ZTTeamFetcherService {
       if (image && image.startsWith('data:')) {
         image = null;
       }
-      const siteName = this.ztteam_extractSiteName($);
+      const { siteName, extraBrandNames, jsonLdHeadline } = this.ztteam_extractBrandMetadata($);
       let { title, content, contentHtml, excerpt } = this.ztteam_parseReadability(
         html,
         url,
       );
 
-      const cleanH1 = $('h1').first().text().trim();
+      const cleanH1 = this.ztteam_extractArticleHeading($);
       const ogTitle = $('meta[property="og:title"]').attr('content')?.trim();
+      const docTitle = $('title').first().text().trim();
       if (cleanH1 && cleanH1.length >= 10) {
         title = cleanH1;
+      } else if (jsonLdHeadline && jsonLdHeadline.length >= 10) {
+        title = jsonLdHeadline;
       } else if (ogTitle && ogTitle.length >= 10) {
         title = ogTitle;
+      } else if ((!title || title.length < 10) && docTitle) {
+        title = docTitle;
       }
+
+      title = this.ztteam_cleanCrawledTitle(title, {
+        url,
+        siteName,
+        extraBrandNames,
+      });
 
       /** Ưu tiên các selector chứa bài viết chính xác, loại bỏ các wrapper ảnh/video ngoài lề */
       const customContentEl =
@@ -1107,7 +1647,7 @@ export class ZTTeamFetcherService {
       }
 
       /** ZTTeam Gatekeeper: Kiểm duyệt chất lượng tiêu đề và nội dung */
-      const validation = this.ztteam_validateStoryArticle(title, content);
+      const validation = this.ztteam_validateStoryArticle(title, content, { url });
       if (!validation.isValid) {
         throw new HttpException(`Không phải bài viết hợp lệ (${validation.reason})`, HttpStatus.BAD_REQUEST);
       }
@@ -1518,7 +2058,7 @@ export class ZTTeamFetcherService {
         if (p.link) {
           articles.push(p.link);
           if (p.title?.rendered) {
-            postTitles[p.link] = p.title.rendered;
+            postTitles[p.link] = this.ztteam_cleanCrawledTitle(p.title.rendered, { url: p.link });
           }
         }
       }

@@ -69,7 +69,10 @@ export class ZTTeamCrawlerService {
     }
 
     const cleanContent = this.fetcherService.ztteam_cleanStoryContent(storyData.content);
-    const storyTitle = storyData.title.trim();
+    const storyTitle = this.fetcherService.ztteam_cleanCrawledTitle(storyData.title, {
+      url: sourceUrl,
+      siteName: storyData.siteName,
+    });
 
     /** ZTTeam Gatekeeper: Kiểm duyệt chất lượng tiêu đề và nội dung */
     const validation = this.fetcherService.ztteam_validateStoryArticle(storyTitle, cleanContent, {
