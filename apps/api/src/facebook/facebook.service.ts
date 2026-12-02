@@ -1907,16 +1907,18 @@ export class ZTTeamFacebookService {
         throw new Error(`Reels API start phase thiếu video_id hoặc upload_url: ${JSON.stringify(startRes.data)}`);
       }
 
-      // Phase 2: Binary upload stream to rupload.facebook.com
+      // Phase 2: Binary upload to rupload.facebook.com (Buffer for <=100MB + Content-Length so rupload header validation passes)
+      const binaryPayload = fileSize <= 100 * 1024 * 1024 ? fs.readFileSync(videoPath) : fs.createReadStream(videoPath);
       await firstValueFrom(
         this.httpService.post(
           uploadUrl,
-          fs.createReadStream(videoPath),
+          binaryPayload,
           {
             headers: {
               Authorization: `OAuth ${token}`,
               offset: '0',
               file_size: String(fileSize),
+              'Content-Length': String(fileSize),
               'Content-Type': 'application/octet-stream',
             },
             maxBodyLength: Infinity,
@@ -2106,7 +2108,28 @@ export class ZTTeamFacebookService {
       description = data?.description || '';
       bestViews = Math.max(bestViews, this.ztteam_extractVideoInsightsPlays(data));
     } catch (e: any) {
-      this.logger.warn(`Failed to fetch video_insights metrics for ${videoId}: ${e.response?.data?.error?.message || e.message}`);
+      const errMsg = e.response?.data?.error?.message || e.message || '';
+      if (!errMsg.includes('nonexisting field')) {
+        this.logger.warn(`Failed to fetch video_insights metrics for ${videoId}: ${errMsg}`);
+      } else {
+        try {
+          const r2 = await firstValueFrom(
+            this.httpService.get(
+              `https://graph.facebook.com/${this.API_VERSION}/${videoId}`,
+              {
+                params: {
+                  fields: 'id,video_insights.metric(blue_reels_play_count,fb_reels_total_plays){name,values}',
+                  access_token: page.page_token_encrypted,
+                }
+              }
+            )
+          );
+          gotAnyData = true;
+          bestViews = Math.max(bestViews, this.ztteam_extractVideoInsightsPlays(r2.data));
+        } catch {
+          // Photo/Feed post node without video_insights -> bỏ qua im lặng
+        }
+      }
     }
 
     // Quietly probe legacy `views` only if needed without letting (#100) nonexisting field fail the call
