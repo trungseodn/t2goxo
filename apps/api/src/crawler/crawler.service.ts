@@ -164,9 +164,8 @@ export class ZTTeamCrawlerService {
 
     this.logger.log(`Posted to WordPress: ID=${wpResult.id}, URL=${wpResult.url}`);
 
-    /** 4. Prepare Fanpage Resource: TITLE VIẾT HOA + Part 1 Hook + Part 2 cho comment */
-    const titleUppercase = storyTitle.toUpperCase();
-    const { part1, part2 } = this.fetcherService.ztteam_extractStoryParts(cleanContent, 900, 700);
+    /** 4. Prepare Fanpage Resource: Natural Story Caption + Part 1 Hook + Part 2 cho comment */
+    const { part1, part2 } = this.fetcherService.ztteam_extractStoryParts(cleanContent, 620, 680);
 
     /** 5. Determine Target Fanpage (Exclusive 1 Post per Fanpage across same Source & Category) */
     const targetPages: any[] = [];
@@ -277,15 +276,17 @@ export class ZTTeamCrawlerService {
     let createdImageId: string | undefined = undefined;
 
     for (const targetPage of targetPages) {
-      /** Prepare Caption & First Comment based on Facebook Viral standard */
-      const captionCTA = '...FULL STORY IN THE COMMENT 👇👇👇';
-      let fanpageCaption = `${titleUppercase}\n\n${part1}\n\n${captionCTA}`;
-      if (targetPage.add_link_to_caption) {
-        fanpageCaption += `\n\n👉 Read full story here: ${wpResult.url}`;
-      }
-
-      const commentCTA = `👉 FULL STORY HERE 👇👇👇\n${wpResult.url}`;
-      let firstCommentText: string | null = part2 ? `${part2}\n\n${commentCTA}` : commentCTA;
+      /** Prepare diverse natural Caption & First Comment (anti-spam pattern variation) */
+      const builtPost = this.ztteam_buildNaturalStoryPost({
+        storyTitle,
+        part1,
+        part2,
+        wpPostUrl: wpResult.url,
+        addLinkToCaption: Boolean(targetPage.add_link_to_caption),
+        seed: `${wpResult.id}_${targetPage.id}`,
+      });
+      const fanpageCaption = builtPost.fanpageCaption;
+      const firstCommentText: string | null = builtPost.firstCommentText;
 
       let imgRecord = await this.prisma.ztteam_images.findFirst({
         where: {
@@ -371,10 +372,16 @@ export class ZTTeamCrawlerService {
 
     /** ZTTeam: Trường hợp KHÔNG CÓ Fanpage nào hoạt động -> Lưu bài viết vào Kho Đăng Thủ Công độc lập (page_id = null) */
     if (targetPages.length === 0) {
-      const captionCTA = '...FULL STORY IN THE COMMENT 👇👇👇';
-      const fanpageCaption = `${titleUppercase}\n\n${part1}\n\n${captionCTA}`;
-      const commentCTA = `👉 FULL STORY HERE 👇👇👇\n${wpResult.url}`;
-      const firstCommentText = part2 ? `${part2}\n\n${commentCTA}` : commentCTA;
+      const manualBuilt = this.ztteam_buildNaturalStoryPost({
+        storyTitle,
+        part1,
+        part2,
+        wpPostUrl: wpResult.url,
+        addLinkToCaption: false,
+        seed: `${wpResult.id}_manual`,
+      });
+      const fanpageCaption = manualBuilt.fanpageCaption;
+      const firstCommentText = manualBuilt.firstCommentText;
 
       let imgRecord = await this.prisma.ztteam_images.findFirst({
         where: {
@@ -442,7 +449,7 @@ export class ZTTeamCrawlerService {
 
       this.logger.log(`[Manual Studio] Created standalone manual post: ${imgRecord.id} (wp_post_id: ${wpResult.id}) with page_id = null`);
 
-      /** Tự động tạo Video Hook 10s cho bài viết Kho Thủ Công */
+      /** Tự động tạo Video Hook cho bài viết Kho Thủ Công */
       this.hookVideoService.ztteam_renderHookVideo(imgRecord.id).catch(err => {
         this.logger.error(`[Manual Store Hook Video Error] ${err.message}`);
       });
@@ -497,8 +504,14 @@ export class ZTTeamCrawlerService {
     }
 
     const primaryPage = targetPages[0];
-    const primaryCaption = `${titleUppercase}\n\n${part1}\n\n...FULL STORY IN THE COMMENT 👇👇👇` + (primaryPage?.add_link_to_caption ? `\n\n👉 Read full story here: ${wpResult.url}` : '');
-    const primaryComment = part2 ? `${part2}\n\n👉 FULL STORY HERE 👇👇👇\n${wpResult.url}` : `👉 FULL STORY HERE 👇👇👇\n${wpResult.url}`;
+    const primaryBuilt = this.ztteam_buildNaturalStoryPost({
+      storyTitle,
+      part1,
+      part2,
+      wpPostUrl: wpResult.url,
+      addLinkToCaption: Boolean(primaryPage?.add_link_to_caption),
+      seed: `${wpResult.id}_${primaryPage?.id || 'manual'}`,
+    });
 
     return {
       success: true,
@@ -506,11 +519,78 @@ export class ZTTeamCrawlerService {
       wpPostId: wpResult.id,
       wpPostUrl: wpResult.url,
       image2kUrl,
-      fanpageCaption: primaryCaption,
-      firstComment: primaryComment,
+      fanpageCaption: primaryBuilt.fanpageCaption,
+      firstComment: primaryBuilt.firstCommentText,
       pageId: primaryPage?.id,
       imageId: createdImageId,
     };
+  }
+
+  /**
+   * ZTTeam: Tạo Caption & Comment tự nhiên, đa dạng (chống mẫu spam trùng lặp chữ HOA + 1 CTA cứng)
+   */
+  private ztteam_buildNaturalStoryPost(params: {
+    storyTitle: string;
+    part1: string;
+    part2?: string | null;
+    wpPostUrl: string;
+    addLinkToCaption: boolean;
+    seed: string;
+  }): { fanpageCaption: string; firstCommentText: string } {
+    const { storyTitle, part1, part2, wpPostUrl, addLinkToCaption, seed } = params;
+
+    let hash = 0;
+    for (let i = 0; i < seed.length; i++) {
+      hash = (hash * 31 + seed.charCodeAt(i)) | 0;
+    }
+    const idx = Math.abs(hash);
+
+    const rawTitle = (storyTitle || '').trim();
+    const readableTitle = rawTitle.length > 10 && rawTitle === rawTitle.toUpperCase()
+      ? rawTitle.charAt(0).toUpperCase() + rawTitle.slice(1).toLowerCase()
+      : rawTitle;
+
+    const captionEndings = [
+      'What would you have done if you were in their shoes?',
+      'Wait until you see how the rest of this unfolded. Let us know your thoughts below.',
+      'Honestly, I did not see that ending coming. Would you have handled it differently?',
+      'Some moments change a family forever. What is your take on this?',
+      'Have you ever witnessed anything like this in real life? Share your thoughts.',
+      'The turning point caught everyone off guard. Drop a comment with your reaction.',
+      'If this happened in your family, how would you respond?',
+      'That single decision changed everything that followed.',
+      'Read carefully—the real surprise comes right after this moment.',
+      'Not everyone gets a second chance to set the record straight like this.',
+      'Sometimes silence says more than a thousand arguments. What do you think?',
+      'Would you forgive after something like this, or walk away for good?',
+    ];
+
+    const commentIntros = [
+      'Here is how the rest of the story unfolded:',
+      'Read the continuation below:',
+      'Full story details:',
+      'See what happened next here:',
+      'Continue reading the rest of the story:',
+      'Here is the complete account:',
+    ];
+
+    const cleanPart1 = (part1 || '').trim();
+    const chosenEnding = captionEndings[idx % captionEndings.length];
+    const chosenCommentIntro = commentIntros[(idx >> 2) % commentIntros.length];
+
+    const captionParts = [readableTitle];
+    if (cleanPart1) captionParts.push(cleanPart1);
+    captionParts.push(chosenEnding);
+    if (addLinkToCaption && wpPostUrl) {
+      captionParts.push(`Read more: ${wpPostUrl}`);
+    }
+
+    const fanpageCaption = captionParts.filter(Boolean).join('\n\n');
+    const firstCommentText = part2
+      ? `${part2}\n\n${chosenCommentIntro}\n${wpPostUrl}`
+      : `${chosenCommentIntro}\n${wpPostUrl}`;
+
+    return { fanpageCaption, firstCommentText };
   }
 
   async ztteam_createSource(siteId: string, data: { sourceUrl: string; sourceCategory: string; frequencyCron: string; addLinkToComment?: boolean; batchSize?: number; keepContentImages?: boolean; maxScanPages?: number; filterNonStories?: boolean }) {

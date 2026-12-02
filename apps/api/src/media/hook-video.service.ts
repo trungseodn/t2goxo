@@ -269,6 +269,7 @@ export function ztteam_getTextStoryTheme(pageIdOrName?: string) {
 @Injectable()
 export class ZTTeamHookVideoService {
   private readonly logger = new Logger('ZTTeamHookVideoService');
+  private static readonly activeRenderIds = new Set<string>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -278,45 +279,160 @@ export class ZTTeamHookVideoService {
     private readonly eventEmitter: EventEmitter2,
   ) { }
 
+  private ztteam_computeVideoDuration(imageId: string, wordCount: number, minSec = 11, maxSec = 15): number {
+    let hash = 0;
+    for (let i = 0; i < imageId.length; i++) {
+      hash = (hash * 31 + imageId.charCodeAt(i)) | 0;
+    }
+    const jitter = (Math.abs(hash) % 3) - 1; /** -1, 0, +1 */
+    const readingSec = Math.round(wordCount / 13.5);
+    return Math.min(maxSec, Math.max(minSec, readingSec + jitter));
+  }
+
+  private ztteam_sanitizeHexColor(raw: any, fallback = '#38bdf8'): string {
+    const s = String(raw || '').trim();
+    return /^#[0-9a-fA-F]{6}$/.test(s) ? s : fallback;
+  }
+
+  private async ztteam_launchPuppeteer() {
+    const execPath = process.env.PUPPETEER_EXECUTABLE_PATH;
+    return puppeteer.launch({
+      headless: true,
+      ...(execPath && fs.existsSync(execPath) ? { executablePath: execPath } : {}),
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+    });
+  }
+
+  private async ztteam_getBgmSeekOffset(audioPath: string, videoDuration: number): Promise<number> {
+    try {
+      const durStr = await new Promise<string>((resolve, reject) => {
+        exec(
+          `ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "${audioPath}"`,
+          { timeout: 5000 },
+          (err, stdout) => (err ? reject(err) : resolve(stdout.trim()))
+        );
+      });
+      const trackDuration = parseFloat(durStr);
+      if (Number.isFinite(trackDuration) && trackDuration > videoDuration + 18) {
+        const maxOffset = Math.min(45, Math.floor(trackDuration - videoDuration - 2));
+        return Math.floor(Math.random() * (maxOffset + 1));
+      }
+    } catch {
+      /** Fallback offset 0 */
+    }
+    return 0;
+  }
+
+  private async ztteam_prepareFfmpegInputImage(sourceImagePath: string, tempDir: string): Promise<string> {
+    const fd = fs.openSync(sourceImagePath, 'r');
+    const buf = Buffer.alloc(16);
+    const bytesRead = fs.readSync(fd, buf, 0, 16, 0);
+    fs.closeSync(fd);
+    if (bytesRead < 8) {
+      throw new Error('File ảnh nguồn bị rỗng hoặc quá nhỏ');
+    }
+
+    const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+    const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    const isWebp = buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP';
+    const isGif = buf.slice(0, 4).toString('ascii') === 'GIF8';
+    const ext = path.extname(sourceImagePath).toLowerCase();
+
+    if ((isPng && ext === '.png') || (isJpeg && (ext === '.jpg' || ext === '.jpeg'))) {
+      return sourceImagePath;
+    }
+
+    if (isJpeg) {
+      const normJpg = path.join(tempDir, 'source_norm.jpg');
+      fs.copyFileSync(sourceImagePath, normJpg);
+      return normJpg;
+    }
+
+    const normExt = isWebp ? '.webp' : isGif ? '.gif' : isPng ? '.png' : '.img';
+    const typedTemp = path.join(tempDir, `source_typed${normExt}`);
+    const outPng = path.join(tempDir, 'source_norm.png');
+    fs.copyFileSync(sourceImagePath, typedTemp);
+
+    await new Promise<void>((resolve, reject) => {
+      exec(
+        `ffmpeg -y -i "${typedTemp}" -frames:v 1 "${outPng}"`,
+        { timeout: 15000 },
+        (error, _stdout, stderr) => {
+          if (error || !fs.existsSync(outPng)) {
+            reject(new Error(`Ảnh nguồn bị hỏng hoặc không phải ảnh hợp lệ (${stderr?.split('\n').slice(-2).join(' ') || error?.message})`));
+          } else {
+            resolve();
+          }
+        }
+      );
+    });
+
+    return outPng;
+  }
+
   /**
-   * ZTTeam: Render video Reel 10s siêu sắc nét từ hình ảnh Hook hoặc Text Story kính mờ Frosted Glass
+   * ZTTeam: Render video Reel 11-15s siêu sắc nét từ hình ảnh Hook hoặc Text Story kính mờ Frosted Glass
    */
   async ztteam_renderHookVideo(
     imageId: string,
     options?: { bgmFilename?: string; forceRegenHook?: boolean; videoEngine?: string }
   ): Promise<{ success: boolean; videoUrl?: string; error?: string }> {
+    if (ZTTeamHookVideoService.activeRenderIds.has(imageId)) {
+      this.logger.warn(`[Render Guard] image=${imageId} đang được render trong tiến trình khác -> bỏ qua trùng lặp.`);
+      return { success: false, error: 'Video đang được render đồng thời, bỏ qua trùng lặp' };
+    }
+
+    ZTTeamHookVideoService.activeRenderIds.add(imageId);
     this.logger.log(`===== START HOOK/TEXT STORY VIDEO RENDER: image=${imageId} =====`);
 
-    const imageRecord = await this.prisma.ztteam_images.findUnique({
-      where: { id: imageId },
-      include: { page: true },
-    });
-
-    if (!imageRecord) {
-      throw new Error(`Không tìm thấy bài viết ${imageId}`);
-    }
-
-    /** ZTTeam: Người dùng yêu cầu chỉ render bài CHƯA ĐĂNG, bài đã đăng rồi bỏ qua để tiết kiệm tài nguyên */
-    if (imageRecord.is_posted && !options?.forceRegenHook) {
-      this.logger.log(`Bài viết ${imageId} đã đăng lên Fanpage (is_posted = true), bỏ qua không render video.`);
-      return { success: true, videoUrl: imageRecord.video_url || undefined };
-    }
-
-    /** Cập nhật trạng thái đang xử lý */
-    await this.prisma.ztteam_images.update({
-      where: { id: imageId },
-      data: { video_status: 'PENDING', error_log: null },
-    });
-    this.eventEmitter.emit('image.updated', { id: imageId, video_status: 'PENDING' });
-
-    const tempDir = path.join(ztteam_getImagesPath(imageId), 'temp_hook_render');
-    if (!fs.existsSync(tempDir)) {
-      fs.mkdirSync(tempDir, { recursive: true });
-    }
-
+    const runId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const tempDir = path.join(ztteam_getImagesPath(imageId), `temp_hook_render_${runId}`);
     let browser: any = null;
+    let imageRecord: any = null;
 
     try {
+      imageRecord = await this.prisma.ztteam_images.findUnique({
+        where: { id: imageId },
+        include: { page: true },
+      });
+
+      if (!imageRecord) {
+        throw new Error(`Không tìm thấy bài viết ${imageId}`);
+      }
+
+      /** ZTTeam: Người dùng yêu cầu chỉ render bài CHƯA ĐĂNG, bài đã đăng rồi bỏ qua để tiết kiệm tài nguyên */
+      if (imageRecord.is_posted && !options?.forceRegenHook) {
+        this.logger.log(`Bài viết ${imageId} đã đăng lên Fanpage (is_posted = true), bỏ qua không render video.`);
+        return { success: true, videoUrl: imageRecord.video_url || undefined };
+      }
+
+      const staleCutoff = new Date(Date.now() - 15 * 60 * 1000);
+      const claimResult = await this.prisma.ztteam_images.updateMany({
+        where: {
+          id: imageId,
+          ...(options?.forceRegenHook
+            ? {}
+            : {
+                OR: [
+                  { video_status: { not: 'RENDERING' } },
+                  { updated_at: { lt: staleCutoff } },
+                ],
+              }),
+        },
+        data: { video_status: 'RENDERING', error_log: null },
+      });
+
+      if (claimResult.count === 0) {
+        this.logger.warn(`[Render Guard] Không chiếm được lock DB RENDERING cho image=${imageId}, bỏ qua trùng lặp.`);
+        return { success: false, error: 'Bài viết đang được tiến trình khác render' };
+      }
+
+      this.eventEmitter.emit('image.updated', { id: imageId, video_status: 'RENDERING' });
+
+      if (!fs.existsSync(tempDir)) {
+        fs.mkdirSync(tempDir, { recursive: true });
+      }
+
       const engine = options?.videoEngine || (imageRecord.page as any)?.video_engine || 'hook_image';
 
       /** 1. Chuẩn bị ảnh nguồn (đối với hook_image thì bắt buộc, text_story có thể linh hoạt) */
@@ -874,14 +990,14 @@ export class ZTTeamHookVideoService {
 </body>
 </html>`;
 
-        browser = await puppeteer.launch({
-          headless: true,
-          args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
-        });
+        browser = await this.ztteam_launchPuppeteer();
         const page = await browser.newPage();
         await page.setViewport({ width: 1080, height: 1920, deviceScaleFactor: 1 });
-        await page.setContent(htmlContent, { waitUntil: 'load' });
-        await page.evaluateHandle('document.fonts.ready');
+        await page.setContent(htmlContent, { waitUntil: 'domcontentloaded', timeout: 15000 });
+        await Promise.race([
+          page.evaluateHandle('document.fonts.ready'),
+          new Promise(r => setTimeout(r, 3500)),
+        ]);
 
         // BẢO ĐẢM TỰ ĐỘNG CĂN CHỈNH: 100% NỘI DUNG VÀ CTA NẰM TRỌN TRONG VIỀN TRONG CỦA CARD
         await page.evaluate(() => {
@@ -950,10 +1066,12 @@ export class ZTTeamHookVideoService {
         const timestamp = Date.now();
         const outputFilename = `text_story_reel_${imageId}_${timestamp}.mp4`;
         const outputVideoPath = path.join(videosDir, outputFilename);
-        const duration = 10;
+        const duration = this.ztteam_computeVideoDuration(imageId, wordCount, 11, 15);
+        const bgmSeek = await this.ztteam_getBgmSeekOffset(audioPath, duration);
+        const barHex = this.ztteam_sanitizeHexColor(theme.ctaColor, '#38bdf8');
 
-        // Video chữ tĩnh 100% không zoom chậm, hình ảnh sắc nét, viền và chữ đứng yên vững chắc
-        const ffmpegCmd = `ffmpeg -y -loop 1 -t ${duration} -i "${framePngPath}" -t ${duration} -i "${audioPath}" -filter_complex "[1:a]atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.5,afade=t=out:st=${duration - 1.5}:d=1.5,volume=0.85[aout]" -map 0:v -map "[aout]" -c:v libx264 -crf 18 -preset medium -pix_fmt yuv420p -r 30 -b:v 8M -maxrate 12M -bufsize 16M -c:a aac -b:a 192k -t ${duration} "${outputVideoPath}"`;
+        // Chữ đứng yên sắc nét 100%, kết hợp thanh tiến trình đọc chuyển động mượt mà trên từng frame + fade in + tiết kiệm CPU
+        const ffmpegCmd = `ffmpeg -y -loop 1 -t ${duration} -i "${framePngPath}" -ss ${bgmSeek} -t ${duration} -i "${audioPath}" -filter_complex "[0:v]fade=t=in:st=0:d=0.35,drawbox=x=0:y=0:w=1080:h=6:color=white@0.12:t=fill[base];color=c=${barHex}@0.9:s=1080x6:d=${duration},format=rgba[bar];[base][bar]overlay=x='-1080+1080*t/${duration}':y=0:shortest=1[vout];[1:a]atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.5,afade=t=out:st=${duration - 1.5}:d=1.5,volume=0.85[aout]" -map "[vout]" -map "[aout]" -threads 2 -c:v libx264 -crf 19 -preset veryfast -pix_fmt yuv420p -r 30 -b:v 6M -maxrate 9M -bufsize 12M -c:a aac -b:a 192k -t ${duration} "${outputVideoPath}"`;
 
         await new Promise<void>((resolve, reject) => {
           exec(ffmpegCmd, { maxBuffer: 1024 * 1024 * 30 }, (error, stdout, stderr) => {
@@ -964,7 +1082,7 @@ export class ZTTeamHookVideoService {
               this.logger.error(`FFmpeg text story render error: ${error.message}\n${cleanStderr}`);
               reject(new Error(actualError));
             } else {
-              this.logger.log(`FFmpeg text story render completed: ${outputFilename}`);
+              this.logger.log(`FFmpeg text story render completed: ${outputFilename} (${duration}s, bgmOffset=${bgmSeek}s)`);
               resolve();
             }
           });
@@ -985,19 +1103,13 @@ export class ZTTeamHookVideoService {
 
         this.eventEmitter.emit('image.updated', updated);
 
-        try {
-          if (fs.existsSync(framePngPath)) fs.unlinkSync(framePngPath);
-        } catch (e) { /** Bỏ qua */ }
-
         return { success: true, videoUrl };
       }
 
       /** =========================================================================
        * NHÁNH 2: ĐỊNH DẠNG HOOK IMAGE REEL (ẢNH 2K + 3 ĐOẠN HOOK MONTSERRAT)
        * ========================================================================= */
-      const imageBase64 = fs.readFileSync(sourceImagePath).toString('base64');
-      const imageExt = path.extname(sourceImagePath).replace('.', '') || 'png';
-      const imageDataUri = `data:image/${imageExt};base64,${imageBase64}`;
+      const safeSourceImagePath = await this.ztteam_prepareFfmpegInputImage(sourceImagePath, tempDir);
 
       /** 3. Tạo kịch bản Hook 3 đoạn bám sát nội dung gốc bằng AI */
       let hookHtml = '';
@@ -1217,14 +1329,14 @@ export class ZTTeamHookVideoService {
 </body>
 </html>`;
 
-      browser = await puppeteer.launch({
-        headless: true,
-        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
-      });
+      browser = await this.ztteam_launchPuppeteer();
       const page = await browser.newPage();
       await page.setViewport({ width: 1080, height: 1920, deviceScaleFactor: 1 });
-      await page.setContent(htmlContent, { waitUntil: 'load' });
-      await page.evaluateHandle('document.fonts.ready');
+      await page.setContent(htmlContent, { waitUntil: 'domcontentloaded', timeout: 15000 });
+      await Promise.race([
+        page.evaluateHandle('document.fonts.ready'),
+        new Promise(r => setTimeout(r, 3500)),
+      ]);
 
       // BẢO ĐẢM TỰ ĐỘNG CĂN CHỈNH HOOK IMAGE: 100% NỘI DUNG VÀ FOOTER NẰM TRỌN TRONG VIỀN CARD
       await page.evaluate(() => {
@@ -1279,7 +1391,7 @@ export class ZTTeamHookVideoService {
       const preferredBgm = options?.bgmFilename || imageRecord.page?.default_bgm;
       const audioPath = this.bgmService.ztteam_resolveBgmPath(preferredBgm);
 
-      /** 7. Render Video bằng FFmpeg với Cinematic Ken Burns Zoom (1.0 -> 1.035) chuẩn từ test_render_sharp_reel_video.js */
+      /** 7. Render Video bằng FFmpeg với Cinematic Ken Burns Zoom (1.0 -> 1.035) + tối ưu CPU */
       const videosDir = ztteam_getVideosPath();
       if (!fs.existsSync(videosDir)) {
         fs.mkdirSync(videosDir, { recursive: true });
@@ -1288,9 +1400,10 @@ export class ZTTeamHookVideoService {
       const timestamp = Date.now();
       const outputFilename = `hook_reel_${imageId}_${timestamp}.mp4`;
       const outputVideoPath = path.join(videosDir, outputFilename);
-      const duration = 10;
+      const duration = this.ztteam_computeVideoDuration(imageId, wordCount, 11, 14);
+      const bgmSeek = await this.ztteam_getBgmSeekOffset(audioPath, duration);
 
-      const ffmpegCmd = `ffmpeg -y -loop 1 -t ${duration} -i "${sourceImagePath}" -loop 1 -t ${duration} -i "${overlayPngPath}" -t ${duration} -i "${audioPath}" -filter_complex "[0:v]scale=1080:774:force_original_aspect_ratio=increase,crop=1080:774:(in_w-1080)/2:(in_h-774)/2,scale='1080*(1+0.035*t/${duration})':-1:eval=frame:flags=bicubic,crop=1080:774:(in_w-1080)/2:(in_h-774)/2[fg];color=c=#011114:s=1080x1920:d=${duration}[base];[base][fg]overlay=0:0[with_img];[with_img][1:v]overlay=0:0[vout];[2:a]atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.4,afade=t=out:st=${duration - 1.5}:d=1.5,volume=0.9[aout]" -map "[vout]" -map "[aout]" -c:v libx264 -crf 18 -preset medium -pix_fmt yuv420p -r 30 -b:v 8M -maxrate 12M -bufsize 16M -c:a aac -b:a 192k -t ${duration} "${outputVideoPath}"`;
+      const ffmpegCmd = `ffmpeg -y -loop 1 -t ${duration} -i "${safeSourceImagePath}" -loop 1 -t ${duration} -i "${overlayPngPath}" -ss ${bgmSeek} -t ${duration} -i "${audioPath}" -filter_complex "[0:v]scale=1080:774:force_original_aspect_ratio=increase,crop=1080:774:(in_w-1080)/2:(in_h-774)/2,scale='1080*(1+0.035*t/${duration})':-1:eval=frame:flags=bicubic,crop=1080:774:(in_w-1080)/2:(in_h-774)/2[fg];color=c=#011114:s=1080x1920:d=${duration}[base];[base][fg]overlay=0:0[with_img];[with_img][1:v]overlay=0:0,fade=t=in:st=0:d=0.35[vout];[2:a]atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.4,afade=t=out:st=${duration - 1.5}:d=1.5,volume=0.9[aout]" -map "[vout]" -map "[aout]" -threads 2 -c:v libx264 -crf 19 -preset veryfast -pix_fmt yuv420p -r 30 -b:v 6M -maxrate 9M -bufsize 12M -c:a aac -b:a 192k -t ${duration} "${outputVideoPath}"`;
 
       await new Promise<void>((resolve, reject) => {
         exec(ffmpegCmd, { maxBuffer: 1024 * 1024 * 30 }, (error, stdout, stderr) => {
@@ -1301,7 +1414,7 @@ export class ZTTeamHookVideoService {
             this.logger.error(`FFmpeg render error: ${error.message}\n${cleanStderr}`);
             reject(new Error(actualError));
           } else {
-            this.logger.log(`FFmpeg render completed: ${outputFilename}`);
+            this.logger.log(`FFmpeg render completed: ${outputFilename} (${duration}s, bgmOffset=${bgmSeek}s)`);
             resolve();
           }
         });
@@ -1323,19 +1436,9 @@ export class ZTTeamHookVideoService {
 
       this.eventEmitter.emit('image.updated', updated);
 
-      /** Dọn dẹp frame tạm */
-      try {
-        if (fs.existsSync(overlayPngPath)) fs.unlinkSync(overlayPngPath);
-      } catch (e) {
-        /** Bỏ qua */
-      }
-
       return { success: true, videoUrl };
     } catch (err: any) {
       this.logger.error(`Hook video render failed for ${imageId}: ${err.message}`);
-      if (browser) {
-        try { await browser.close(); } catch (e) { /** Bỏ qua */ }
-      }
 
       await this.prisma.ztteam_images.update({
         where: { id: imageId },
@@ -1343,7 +1446,7 @@ export class ZTTeamHookVideoService {
           video_status: 'FAILED',
           error_log: `Hook Render Error: ${err.message}`,
         },
-      });
+      }).catch(() => {});
 
       this.eventEmitter.emit('image.updated', { id: imageId, video_status: 'FAILED' });
 
@@ -1368,6 +1471,18 @@ export class ZTTeamHookVideoService {
       }
 
       return { success: false, error: ztteam_extractErrorMessage(err) };
+    } finally {
+      if (browser) {
+        try { await browser.close(); } catch { /** Bỏ qua */ }
+      }
+      try {
+        if (fs.existsSync(tempDir)) {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      } catch {
+        /** Bỏ qua */
+      }
+      ZTTeamHookVideoService.activeRenderIds.delete(imageId);
     }
   }
 }

@@ -1354,7 +1354,7 @@ export class ZTTeamFacebookService {
           break;
         case 4:
         default:
-          BASE_GOLDEN_TIMES = ['05:00', '11:30', '16:30', '20:00'];
+          BASE_GOLDEN_TIMES = ['05:00', '09:00', '12:00', '21:00'];
           break;
       }
     }
@@ -1536,7 +1536,30 @@ export class ZTTeamFacebookService {
   }
 
   /**
-   * ZTTeam: Lấy tổng số lượt xem video thực tế từ API Facebook /{pageId}/videos
+   * ZTTeam: Trích xuất plays chuẩn từ Graph API video_insights (hỗ trợ cả field name lẫn metric id)
+   */
+  private ztteam_extractVideoInsightsPlays(videoObj: any): number {
+    let bluePlays = 0;
+    let totalPlays = 0;
+    const insightList = videoObj?.video_insights?.data;
+    if (Array.isArray(insightList)) {
+      for (const m of insightList) {
+        const metricName = String(m?.name || '');
+        const metricId = String(m?.id || '');
+        const val = Number(m?.values?.[0]?.value) || 0;
+        if (metricName === 'blue_reels_play_count' || metricId.includes('blue_reels_play_count')) {
+          bluePlays = Math.max(bluePlays, val);
+        }
+        if (metricName === 'fb_reels_total_plays' || metricId.includes('fb_reels_total_plays')) {
+          totalPlays = Math.max(totalPlays, val);
+        }
+      }
+    }
+    return Math.max(bluePlays, totalPlays);
+  }
+
+  /**
+   * ZTTeam: Lấy tổng số lượt xem video/reel thực tế từ API Facebook /{pageId}/video_reels & /{pageId}/videos
    */
   async ztteam_getPageVideoViews(pageId: string): Promise<number> {
     const page = await this.prisma.ztteam_pages.findFirst({
@@ -1545,6 +1568,27 @@ export class ZTTeamFacebookService {
 
     if (!page || !page.page_token_encrypted) {
       return 0;
+    }
+
+    const viewsById = new Map<string, number>();
+
+    try {
+      const reelsRes = await firstValueFrom(
+        this.httpService.get(`https://graph.facebook.com/${this.API_VERSION}/${page.fb_page_id}/video_reels`, {
+          params: {
+            fields: 'id,video_insights.metric(blue_reels_play_count,fb_reels_total_plays){name,values}',
+            limit: 100,
+            access_token: page.page_token_encrypted,
+          },
+        })
+      );
+      for (const r of reelsRes.data?.data || []) {
+        if (!r?.id) continue;
+        const plays = this.ztteam_extractVideoInsightsPlays(r);
+        viewsById.set(r.id, Math.max(viewsById.get(r.id) || 0, plays));
+      }
+    } catch (e: any) {
+      this.logger.warn(`Lỗi lấy video_reels views cho Fanpage ${page.name}: ${e.response?.data?.error?.message || e.message}`);
     }
 
     try {
@@ -1557,12 +1601,20 @@ export class ZTTeamFacebookService {
           },
         })
       );
-      const videos = res.data?.data || [];
-      return videos.reduce((sum: number, v: any) => sum + (Number(v.views) || 0), 0);
-    } catch (e: any) {
-      this.logger.warn(`Lỗi lấy video views cho Fanpage ${page.name}: ${e.message}`);
-      return 0;
+      for (const v of res.data?.data || []) {
+        if (!v?.id) continue;
+        const vViews = Number(v.views) || 0;
+        viewsById.set(v.id, Math.max(viewsById.get(v.id) || 0, vViews));
+      }
+    } catch {
+      // Field views trên /videos có thể bị Meta deprecated ở một số page/phiên bản API -> bỏ qua im lặng
     }
+
+    let total = 0;
+    for (const val of viewsById.values()) {
+      total += val;
+    }
+    return total;
   }
 
   async ztteam_getTopPosts(pageId: string, userId: string) {
@@ -1619,8 +1671,29 @@ export class ZTTeamFacebookService {
         );
       }
 
-      /** Lấy danh sách videos từ Facebook để có con số lượt xem (video views) chuẩn xác */
-      let videoViewsMap: Record<string, number> = {};
+      /** Lấy danh sách video_reels + videos từ Facebook để có lượt xem chuẩn xác */
+      const videoViewsMap: Record<string, number> = {};
+      try {
+        const reelsRes = await firstValueFrom(
+          this.httpService.get(`https://graph.facebook.com/${this.API_VERSION}/${realFbPageId}/video_reels`, {
+            params: {
+              fields: 'id,video_insights.metric(blue_reels_play_count,fb_reels_total_plays){name,values}',
+              limit: 25,
+              access_token: page.page_token_encrypted
+            }
+          })
+        );
+        if (reelsRes.data?.data) {
+          for (const r of reelsRes.data.data) {
+            if (r.id) {
+              videoViewsMap[r.id] = Math.max(videoViewsMap[r.id] || 0, this.ztteam_extractVideoInsightsPlays(r));
+            }
+          }
+        }
+      } catch {
+        /** Ignore reel insights fetch error */
+      }
+
       try {
         const videoRes = await firstValueFrom(
           this.httpService.get(`https://graph.facebook.com/${this.API_VERSION}/${realFbPageId}/videos`, {
@@ -1633,11 +1706,13 @@ export class ZTTeamFacebookService {
         );
         if (videoRes.data?.data) {
           for (const v of videoRes.data.data) {
-            if (v.id) videoViewsMap[v.id] = v.views || 0;
+            if (v.id) {
+              videoViewsMap[v.id] = Math.max(videoViewsMap[v.id] || 0, Number(v.views) || 0);
+            }
           }
         }
-      } catch (e: any) {
-        /** Ignore video fetch error */
+      } catch {
+        /** Ignore legacy video views fetch error */
       }
 
       /** Lấy post_clicks song song cho từng bài để xử lý siêu tốc */
@@ -1782,7 +1857,8 @@ export class ZTTeamFacebookService {
   }
 
   /**
-   * Publish a generated Reel to the Fanpage
+   * Publish a generated Reel to the Fanpage via native 3-step Reels Publishing API (v25.0)
+   * Fallback to /{pageId}/videos only on non-auth/non-checkpoint/non-rate-limit upload errors
    */
   async ztteam_publishReel(pageId: string, videoPath: string, description: string) {
     const page = await this.prisma.ztteam_pages.findFirst({
@@ -1793,26 +1869,108 @@ export class ZTTeamFacebookService {
       throw new Error('Fanpage không tồn tại hoặc chưa cấu hình token');
     }
 
-    try {
-      const FormData = require('form-data');
-      const fs = require('fs');
-      const form = new FormData();
-      form.append('access_token', page.page_token_encrypted);
-      form.append('description', description);
-      form.append('source', fs.createReadStream(videoPath));
+    const fs = require('fs');
+    const token = page.page_token_encrypted;
 
-      const response = await firstValueFrom(
+    const shouldSkipFallback = (err: any): boolean => {
+      const errObj = err?.response?.data?.error;
+      const code = Number(errObj?.code || 0);
+      const subcode = Number(errObj?.error_subcode || 0);
+      const msg = String(errObj?.message || err?.message || '').toLowerCase();
+      if ([190, 200, 10, 368, 4, 17, 32, 613].includes(code)) return true;
+      if (subcode === 4854002) return true;
+      if (msg.includes('confirm your identity') || msg.includes('checkpoint') || msg.includes('xác nhận danh tính')) return true;
+      return false;
+    };
+
+    try {
+      const stat = fs.statSync(videoPath);
+      const fileSize = Number(stat.size || 0);
+      if (fileSize <= 0) {
+        throw new Error(`File video trống hoặc không hợp lệ: ${videoPath}`);
+      }
+
+      // Phase 1: Start Reel upload session
+      const startRes = await firstValueFrom(
         this.httpService.post(
-          `https://graph.facebook.com/${this.API_VERSION}/${pageId}/videos`,
-          form,
-          { headers: form.getHeaders(), maxBodyLength: Infinity }
+          `https://graph.facebook.com/${this.API_VERSION}/${pageId}/video_reels`,
+          {
+            upload_phase: 'start',
+            access_token: token,
+          }
         )
       );
 
-      return response.data;
-    } catch (error: any) {
-      this.logger.error('Error publishing reel to Facebook', error.response?.data || error.message);
-      throw error;
+      const videoId = startRes.data?.video_id;
+      const uploadUrl = startRes.data?.upload_url;
+      if (!videoId || !uploadUrl) {
+        throw new Error(`Reels API start phase thiếu video_id hoặc upload_url: ${JSON.stringify(startRes.data)}`);
+      }
+
+      // Phase 2: Binary upload stream to rupload.facebook.com
+      await firstValueFrom(
+        this.httpService.post(
+          uploadUrl,
+          fs.createReadStream(videoPath),
+          {
+            headers: {
+              Authorization: `OAuth ${token}`,
+              offset: '0',
+              file_size: String(fileSize),
+              'Content-Type': 'application/octet-stream',
+            },
+            maxBodyLength: Infinity,
+            maxContentLength: Infinity,
+            timeout: 120000,
+          }
+        )
+      );
+
+      // Phase 3: Finish & Publish as native Reel
+      const finishRes = await firstValueFrom(
+        this.httpService.post(
+          `https://graph.facebook.com/${this.API_VERSION}/${pageId}/video_reels`,
+          {
+            upload_phase: 'finish',
+            video_id: videoId,
+            video_state: 'PUBLISHED',
+            description,
+            access_token: token,
+          }
+        )
+      );
+
+      this.logger.log(`[Reels API 3-Phase] Published native Reel ${videoId} to page ${page.name}`);
+      return { ...(finishRes.data || {}), id: videoId };
+    } catch (reelsError: any) {
+      if (shouldSkipFallback(reelsError)) {
+        this.logger.error('Error publishing native reel to Facebook (non-fallback error)', reelsError.response?.data || reelsError.message);
+        throw reelsError;
+      }
+
+      const reelsErrMsg = reelsError.response?.data?.error?.message || reelsError.message;
+      this.logger.warn(`[Reels API 3-Phase] Fallback sang /{pageId}/videos cho page ${page.name}: ${reelsErrMsg}`);
+
+      try {
+        const FormData = require('form-data');
+        const form = new FormData();
+        form.append('access_token', token);
+        form.append('description', description);
+        form.append('source', fs.createReadStream(videoPath));
+
+        const response = await firstValueFrom(
+          this.httpService.post(
+            `https://graph.facebook.com/${this.API_VERSION}/${pageId}/videos`,
+            form,
+            { headers: form.getHeaders(), maxBodyLength: Infinity, maxContentLength: Infinity }
+          )
+        );
+
+        return response.data;
+      } catch (fallbackError: any) {
+        this.logger.error('Error publishing reel to Facebook (fallback /videos)', fallbackError.response?.data || fallbackError.message);
+        throw fallbackError;
+      }
     }
   }
 
@@ -1913,7 +2071,7 @@ export class ZTTeamFacebookService {
   }
 
   /**
-   * ZTTeam: Lấy lượt xem và thông tin video đơn lẻ từ Graph API
+   * ZTTeam: Lấy lượt xem và thông tin video/reel đơn lẻ từ Graph API (ưu tiên video_insights, tránh lỗi deprecated views)
    */
   async ztteam_getVideoMetrics(pageId: string, videoId: string): Promise<{ views: number; description?: string } | null> {
     const page = await this.prisma.ztteam_pages.findFirst({
@@ -1927,42 +2085,62 @@ export class ZTTeamFacebookService {
 
     if (!page || !page.page_token_encrypted) return null;
 
+    let bestViews = 0;
+    let description = '';
+    let gotAnyData = false;
+
     try {
       const response = await firstValueFrom(
         this.httpService.get(
           `https://graph.facebook.com/${this.API_VERSION}/${videoId}`,
           {
             params: {
-              fields: 'id,views,description,video_insights.metric(blue_reels_play_count,fb_reels_total_plays){values}',
+              fields: 'id,description,video_insights.metric(blue_reels_play_count,fb_reels_total_plays){name,values}',
               access_token: page.page_token_encrypted,
             }
           }
         )
       );
       const data = response.data;
-      const vViews = Number(data?.views) || 0;
-      let bluePlays = 0;
-      let totalPlays = 0;
-      if (data?.video_insights?.data) {
-        for (const m of data.video_insights.data) {
-          if (m.name === 'blue_reels_play_count') bluePlays = m.values?.[0]?.value || 0;
-          if (m.name === 'fb_reels_total_plays') totalPlays = m.values?.[0]?.value || 0;
-        }
-      }
-      const totalViews = Math.max(vViews, bluePlays, totalPlays);
-
-      return {
-        views: totalViews,
-        description: data?.description || '',
-      };
+      gotAnyData = true;
+      description = data?.description || '';
+      bestViews = Math.max(bestViews, this.ztteam_extractVideoInsightsPlays(data));
     } catch (e: any) {
-      this.logger.warn(`Failed to fetch video metrics for ${videoId}: ${e.response?.data?.error?.message || e.message}`);
-      return null;
+      this.logger.warn(`Failed to fetch video_insights metrics for ${videoId}: ${e.response?.data?.error?.message || e.message}`);
     }
+
+    // Quietly probe legacy `views` only if needed without letting (#100) nonexisting field fail the call
+    if (!gotAnyData || bestViews === 0) {
+      try {
+        const legacyRes = await firstValueFrom(
+          this.httpService.get(
+            `https://graph.facebook.com/${this.API_VERSION}/${videoId}`,
+            {
+              params: {
+                fields: 'id,views,description',
+                access_token: page.page_token_encrypted,
+              }
+            }
+          )
+        );
+        const lData = legacyRes.data;
+        gotAnyData = true;
+        if (!description && lData?.description) description = lData.description;
+        bestViews = Math.max(bestViews, Number(lData?.views) || 0);
+      } catch {
+        // Ignore (#100) nonexisting field (views) on v25.0 Reels or Photo nodes
+      }
+    }
+
+    if (!gotAnyData) return null;
+    return {
+      views: bestViews,
+      description,
+    };
   }
 
   /**
-   * ZTTeam: Batch lấy lượt xem của 50 video gần nhất trên Fanpage để tiết kiệm quota API
+   * ZTTeam: Batch lấy lượt xem của các Reel & Video gần nhất trên Fanpage (ưu tiên /video_reels)
    */
   async ztteam_getPageRecentVideoMetrics(pageId: string, limit = 50): Promise<Map<string, { views: number; description?: string }>> {
     const page = await this.prisma.ztteam_pages.findFirst({
@@ -1977,38 +2155,77 @@ export class ZTTeamFacebookService {
     const resultMap = new Map<string, { views: number; description?: string }>();
     if (!page || !page.page_token_encrypted) return resultMap;
 
+    const mergeMetric = (id: string, views: number, desc?: string) => {
+      if (!id) return;
+      const existing = resultMap.get(id);
+      resultMap.set(id, {
+        views: Math.max(existing?.views || 0, views),
+        description: existing?.description || desc || '',
+      });
+    };
+
+    // 1. Primary: /{fb_page_id}/video_reels (hoạt động ổn định với video_insights trên Graph API v25.0)
     try {
-      const response = await firstValueFrom(
+      const reelsRes = await firstValueFrom(
         this.httpService.get(
-          `https://graph.facebook.com/${this.API_VERSION}/${page.fb_page_id}/videos`,
+          `https://graph.facebook.com/${this.API_VERSION}/${page.fb_page_id}/video_reels`,
           {
             params: {
-              fields: 'id,views,description,video_insights.metric(blue_reels_play_count,fb_reels_total_plays){values}',
+              fields: 'id,description,video_insights.metric(blue_reels_play_count,fb_reels_total_plays){name,values}',
               limit,
               access_token: page.page_token_encrypted,
             }
           }
         )
       );
-      const videos = response.data?.data || [];
-      for (const v of videos) {
-        const vViews = Number(v.views) || 0;
-        let bluePlays = 0;
-        let totalPlays = 0;
-        if (v.video_insights?.data) {
-          for (const m of v.video_insights.data) {
-            if (m.name === 'blue_reels_play_count') bluePlays = m.values?.[0]?.value || 0;
-            if (m.name === 'fb_reels_total_plays') totalPlays = m.values?.[0]?.value || 0;
-          }
-        }
-        resultMap.set(v.id, {
-          views: Math.max(vViews, bluePlays, totalPlays),
-          description: v.description || '',
-        });
+      for (const r of reelsRes.data?.data || []) {
+        mergeMetric(r.id, this.ztteam_extractVideoInsightsPlays(r), r.description);
       }
     } catch (e: any) {
-      this.logger.warn(`Failed to fetch recent videos for page ${page.name}: ${e.response?.data?.error?.message || e.message}`);
+      this.logger.warn(`Failed to fetch recent video_reels for page ${page.name}: ${e.response?.data?.error?.message || e.message}`);
     }
+
+    // 2. Secondary (silent merge): /{fb_page_id}/videos (cho các video thường hoặc fallback)
+    try {
+      const videosRes = await firstValueFrom(
+        this.httpService.get(
+          `https://graph.facebook.com/${this.API_VERSION}/${page.fb_page_id}/videos`,
+          {
+            params: {
+              fields: 'id,description,video_insights.metric(blue_reels_play_count,fb_reels_total_plays){name,values}',
+              limit,
+              access_token: page.page_token_encrypted,
+            }
+          }
+        )
+      );
+      for (const v of videosRes.data?.data || []) {
+        mergeMetric(v.id, this.ztteam_extractVideoInsightsPlays(v), v.description);
+      }
+    } catch {
+      // Ignore if /videos endpoint fails or lacks insights permission
+    }
+
+    try {
+      const legacyVideosRes = await firstValueFrom(
+        this.httpService.get(
+          `https://graph.facebook.com/${this.API_VERSION}/${page.fb_page_id}/videos`,
+          {
+            params: {
+              fields: 'id,views,description',
+              limit,
+              access_token: page.page_token_encrypted,
+            }
+          }
+        )
+      );
+      for (const v of legacyVideosRes.data?.data || []) {
+        mergeMetric(v.id, Number(v.views) || 0, v.description);
+      }
+    } catch {
+      // Field views trên /videos có thể bị deprecated trên v25.0 -> bỏ qua im lặng
+    }
+
     return resultMap;
   }
 

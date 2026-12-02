@@ -67,12 +67,141 @@ export class ZTTeamAIService {
       } catch (err: any) {
         lastError = err;
         this.logger.warn(`Gemini model ${modelName} gặp lỗi (${err.message}), đang thử model dự phòng...`);
-        /** Nghỉ 1 giây trước khi thử model tiếp theo */
-        await new Promise(r => setTimeout(r, 1000));
+        await new Promise(r => setTimeout(r, 300));
       }
     }
 
     throw lastError;
+  }
+
+  /**
+   * ZTTeam: Tự động xoay vòng đa Provider (Active Provider -> Gemini -> DeepSeek -> OpenAI)
+   * Tránh chết toàn bộ pipeline render/crawl khi 1 nhà cung cấp hết credit (402/429) hoặc sập tạm thời
+   */
+  private async ztteam_callTextAIWithFailover(params: {
+    systemPrompt?: string;
+    userPrompt: string;
+    jsonMode?: boolean;
+    temperature?: number;
+    maxTokens?: number;
+    timeoutMs?: number;
+  }): Promise<string> {
+    const settings = await this.getSettings();
+    const candidates: Array<'gemini' | 'deepseek' | 'openai'> = [];
+    const pushIfConfigured = (p: 'gemini' | 'deepseek' | 'openai') => {
+      if (candidates.includes(p)) return;
+      if (p === 'gemini' && settings.geminiKey?.trim()) candidates.push(p);
+      if (p === 'deepseek' && settings.deepseekKey?.trim()) candidates.push(p);
+      if (p === 'openai' && settings.openaiKey?.trim()) candidates.push(p);
+    };
+
+    const primary = (settings.activeProvider || 'gemini').toLowerCase() as 'gemini' | 'deepseek' | 'openai';
+    pushIfConfigured(primary);
+    pushIfConfigured('gemini');
+    pushIfConfigured('deepseek');
+    pushIfConfigured('openai');
+
+    if (candidates.length === 0) {
+      throw new Error('Không tìm thấy API Key AI khả dụng (Gemini / DeepSeek / OpenAI)');
+    }
+
+    const errors: string[] = [];
+
+    for (const provider of candidates) {
+      try {
+        if (provider === 'gemini') {
+          const combinedPrompt = params.systemPrompt
+            ? `${params.systemPrompt}\n\n${params.userPrompt}`
+            : params.userPrompt;
+          const execPromise = this.ztteam_callGeminiWithFallback(settings.geminiKey!, combinedPrompt, {
+            jsonMode: params.jsonMode,
+            temperature: params.temperature,
+            maxTokens: params.maxTokens,
+          });
+          const text = params.timeoutMs
+            ? await Promise.race([
+                execPromise,
+                new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`Gemini timeout (${params.timeoutMs}ms)`)), params.timeoutMs)),
+              ])
+            : await execPromise;
+          if (text && text.trim()) return text.trim();
+          throw new Error('Gemini returned empty response');
+        }
+
+        const OpenAIClient = require('openai').default || OpenAI;
+        const isDeepseek = provider === 'deepseek';
+        const apiKey = (isDeepseek ? settings.deepseekKey : settings.openaiKey)!.trim();
+        const baseURL = isDeepseek ? 'https://api.deepseek.com' : undefined;
+        const modelName = isDeepseek ? 'deepseek-chat' : 'gpt-4o-mini';
+
+        const openai = new OpenAIClient({ apiKey, baseURL });
+        const messages: Array<{ role: 'system' | 'user'; content: string }> = [];
+        if (params.systemPrompt) {
+          messages.push({ role: 'system', content: params.systemPrompt });
+        }
+        messages.push({ role: 'user', content: params.userPrompt });
+
+        const reqPromise = openai.chat.completions.create({
+          model: modelName,
+          messages,
+          ...(params.jsonMode ? { response_format: { type: 'json_object' } } : {}),
+          ...(params.maxTokens ? { max_tokens: params.maxTokens } : {}),
+          temperature: params.temperature ?? 0.75,
+        });
+
+        const response: any = params.timeoutMs
+          ? await Promise.race([
+              reqPromise,
+              new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`${provider} timeout (${params.timeoutMs}ms)`)), params.timeoutMs)),
+            ])
+          : await reqPromise;
+
+        const text = response?.choices?.[0]?.message?.content?.trim() || '';
+        if (text) return text;
+        throw new Error(`${provider} returned empty response`);
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        errors.push(`${provider}: ${msg}`);
+        this.logger.warn(`[AI Failover] Provider "${provider}" thất bại (${msg}). Chuyển sang provider dự phòng...`);
+      }
+    }
+
+    throw new Error(`Tất cả AI provider đều thất bại: ${errors.join(' | ')}`);
+  }
+
+  /**
+   * ZTTeam: Làm sạch văn bản truyện trước khi đưa vào AI hoặc Fallback Render
+   * Loại bỏ CTA lặp, URL thừa và tiêu đề viết hoa bị dính trùng ở đầu ai_caption
+   */
+  private ztteam_sanitizeStoryInput(title: string, rawContent: string): { cleanTitle: string; cleanContent: string } {
+    const cleanTitle = (title || '')
+      .replace(/<[^>]*>?/gm, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    let cleanContent = (rawContent || '')
+      .replace(/<[^>]*>?/gm, '')
+      .replace(/\.\.\.\s*FULL STORY IN THE COMMENT[\s\S]*$/i, '')
+      .replace(/FULL STORY IN THE COMMENT[\s\S]*$/i, '')
+      .replace(/(?:👉|🔥|📌|👇|🔗)?\s*(?:Read full story here|Full article link|Full story|Discover more here)\s*:?\s*https?:\/\/\S+/gi, '')
+      .replace(/https?:\/\/\S+/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (cleanTitle.length > 10 && cleanContent.length > cleanTitle.length) {
+      const normalizeCmp = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const titleNorm = normalizeCmp(cleanTitle);
+      const prefixSlice = cleanContent.slice(0, cleanTitle.length + 12);
+      const prefixNorm = normalizeCmp(prefixSlice);
+      if (titleNorm.length > 8 && prefixNorm.startsWith(titleNorm)) {
+        const stripped = cleanContent.slice(cleanTitle.length).replace(/^[\s\-–—:.,…"”'"]+/, '').trim();
+        if (stripped.length > 40) {
+          cleanContent = stripped;
+        }
+      }
+    }
+
+    return { cleanTitle, cleanContent };
   }
 
   /**
@@ -85,31 +214,12 @@ export class ZTTeamAIService {
       return 'Awesome short video!';
     }
     try {
-      if (settings.activeProvider === 'gemini' && settings.geminiKey) {
-        const text = await this.ztteam_callGeminiWithFallback(settings.geminiKey, promptText, { temperature: 0.8 });
-        return (text || '').trim();
-      } else {
-        const OpenAI = require('openai').default;
-        const isDeepseek = settings.activeProvider === 'deepseek' && settings.deepseekKey;
-        const rawKey = isDeepseek ? settings.deepseekKey : settings.openaiKey;
-        const apiKey = (rawKey || '').trim();
-        const baseURL = isDeepseek ? 'https://api.deepseek.com' : undefined;
-        const modelName = isDeepseek ? 'deepseek-chat' : 'gpt-4o-mini';
-
-        if (!apiKey) throw new Error(`Missing API Key for ${settings.activeProvider}`);
-
-        const openai = new OpenAI({ apiKey, baseURL });
-        const response = await openai.chat.completions.create({
-          model: modelName,
-          messages: [
-            { role: 'user', content: promptText }
-          ],
-          max_tokens: 300,
-          temperature: 0.8,
-        });
-
-        return response.choices[0]?.message?.content?.trim() || 'Awesome short video!';
-      }
+      const text = await this.ztteam_callTextAIWithFailover({
+        userPrompt: promptText,
+        temperature: 0.8,
+        maxTokens: 300,
+      });
+      return text || 'Awesome short video!';
     } catch (e: any) {
       this.logger.error(`Error generating short caption: ${e.message}`);
       return 'Awesome short video!';
@@ -162,50 +272,20 @@ BẮT BUỘC TRẢ VỀ DẠNG KẾT QUẢ ĐÚNG THEO ĐỊNH DẠNG JSON SAU (
     const userContent = `Generate Reel content from the following article:\n\n${postContent.substring(0, 2000)}`;
 
     try {
-      if (settings.activeProvider === 'gemini' && settings.geminiKey) {
-        const text = await this.ztteam_callGeminiWithFallback(
-          settings.geminiKey,
-          `${promptWithRules}\n\n${userContent}`,
-          { jsonMode: true, temperature: 0.8, maxTokens: Math.max(2000, Math.round(maxWords * 8)) }
-        );
-        const jsonResult = this.ztteam_safeParseJson(text);
-        return {
-          caption: jsonResult.caption || '',
-          hook: jsonResult.hook || '',
-          sub_voice: jsonResult.sub_voice || ''
-        };
-      } else {
-        /** Fallback or explicit choice for OpenAI / Deepseek */
-        const isDeepseek = settings.activeProvider === 'deepseek' && settings.deepseekKey;
-        const rawKey = isDeepseek ? settings.deepseekKey : settings.openaiKey;
-        const apiKey = (rawKey || '').trim();
-        const baseURL = isDeepseek ? 'https://api.deepseek.com' : undefined;
-        const modelName = isDeepseek ? 'deepseek-chat' : 'gpt-4o-mini';
-
-        if (!apiKey) throw new Error(`Missing API Key for ${settings.activeProvider}`);
-
-        const openai = new OpenAI({ apiKey, baseURL });
-        const response = await openai.chat.completions.create({
-          model: modelName,
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: promptWithRules },
-            { role: 'user', content: userContent },
-          ],
-          max_tokens: Math.max(2000, Math.round(maxWords * 8)),
-          temperature: 0.8,
-        });
-
-        const resultString = response.choices[0]?.message?.content?.trim() || '{}';
-        const result = this.ztteam_safeParseJson(resultString);
-
-        this.logger.log(`Script generated: Hook="${result.hook}"`);
-        return {
-          caption: result.caption || '',
-          hook: result.hook || '',
-          sub_voice: result.sub_voice || ''
-        };
-      }
+      const resultString = await this.ztteam_callTextAIWithFailover({
+        systemPrompt: promptWithRules,
+        userPrompt: userContent,
+        jsonMode: true,
+        temperature: 0.8,
+        maxTokens: Math.max(2000, Math.round(maxWords * 8)),
+      });
+      const result = this.ztteam_safeParseJson(resultString);
+      this.logger.log(`Script generated: Hook="${result.hook}"`);
+      return {
+        caption: result.caption || '',
+        hook: result.hook || '',
+        sub_voice: result.sub_voice || ''
+      };
     } catch (error: any) {
       this.logger.error(`AI script generation failed: ${error.message}`);
       throw new Error('Lỗi tạo kịch bản AI: ' + error.message);
@@ -310,46 +390,18 @@ BẮT BUỘC TRẢ VỀ DẠNG KẾT QUẢ ĐÚNG THEO ĐỊNH DẠNG JSON SAU (
     const userContent = `Generate Facebook image post content from the following article:\n\n${postContent.substring(0, 2000)}`;
 
     try {
-      if (settings.activeProvider === 'gemini' && settings.geminiKey) {
-        const text = await this.ztteam_callGeminiWithFallback(
-          settings.geminiKey,
-          `${promptWithRules}\n\n${userContent}`,
-          { jsonMode: true, temperature: 0.8, maxTokens: 2000 }
-        );
-        const jsonResult = this.ztteam_safeParseJson(text);
-        return {
-          caption: jsonResult.caption || '',
-          comment: jsonResult.comment || ''
-        };
-      } else {
-        const isDeepseek = settings.activeProvider === 'deepseek' && settings.deepseekKey;
-        const rawKey = isDeepseek ? settings.deepseekKey : settings.openaiKey;
-        const apiKey = (rawKey || '').trim();
-        const baseURL = isDeepseek ? 'https://api.deepseek.com' : undefined;
-        const modelName = isDeepseek ? 'deepseek-chat' : 'gpt-4o-mini';
-
-        if (!apiKey) throw new Error(`Missing API Key for ${settings.activeProvider}`);
-
-        const openai = new OpenAI({ apiKey, baseURL });
-        const response = await openai.chat.completions.create({
-          model: modelName,
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: promptWithRules },
-            { role: 'user', content: userContent },
-          ],
-          max_tokens: 2000,
-          temperature: 0.8,
-        });
-
-        const resultString = response.choices[0]?.message?.content?.trim() || '{}';
-        const result = this.ztteam_safeParseJson(resultString);
-
-        return {
-          caption: result.caption || '',
-          comment: result.comment || ''
-        };
-      }
+      const resultString = await this.ztteam_callTextAIWithFailover({
+        systemPrompt: promptWithRules,
+        userPrompt: userContent,
+        jsonMode: true,
+        temperature: 0.8,
+        maxTokens: 2000,
+      });
+      const result = this.ztteam_safeParseJson(resultString);
+      return {
+        caption: result.caption || '',
+        comment: result.comment || ''
+      };
     } catch (error: any) {
       this.logger.error(`AI image content generation failed: ${error.message}`);
       throw new Error('Lỗi tạo content AI: ' + error.message);
@@ -588,47 +640,19 @@ YOU MUST RETURN EXACTLY ONE JSON OBJECT WITH THE FOLLOWING STRUCTURE:
     const userContent = `Original Script:\n\n${originalText.substring(0, 3000)}`;
 
     try {
-      if (settings.activeProvider === 'gemini' && settings.geminiKey) {
-        const text = await this.ztteam_callGeminiWithFallback(
-          settings.geminiKey,
-          `${promptWithRules}\n\n${userContent}`,
-          { jsonMode: true, temperature: 0.8, maxTokens: 500 }
-        );
-        const jsonResult = JSON.parse(text || '{}');
-        return {
-          caption: jsonResult.caption || '',
-          hook: jsonResult.hook || '',
-          sub_voice: jsonResult.sub_voice || ''
-        };
-      } else {
-        const OpenAI = require('openai').default;
-        const isDeepseek = settings.activeProvider === 'deepseek' && settings.deepseekKey;
-        const rawKey = isDeepseek ? settings.deepseekKey : settings.openaiKey;
-        const apiKey = (rawKey || '').trim();
-        const baseURL = isDeepseek ? 'https://api.deepseek.com' : undefined;
-        const modelName = isDeepseek ? 'deepseek-chat' : 'gpt-4o-mini';
-
-        const openai = new OpenAI({ apiKey, baseURL });
-        const response = await openai.chat.completions.create({
-          model: modelName,
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: promptWithRules },
-            { role: 'user', content: userContent },
-          ],
-          max_tokens: 500,
-          temperature: 0.8,
-        });
-
-        const resultString = response.choices[0]?.message?.content?.trim() || '{}';
-        const result = JSON.parse(resultString);
-
-        return {
-          caption: result.caption || '',
-          hook: result.hook || '',
-          sub_voice: result.sub_voice || ''
-        };
-      }
+      const resultString = await this.ztteam_callTextAIWithFailover({
+        systemPrompt: promptWithRules,
+        userPrompt: userContent,
+        jsonMode: true,
+        temperature: 0.8,
+        maxTokens: 500,
+      });
+      const result = this.ztteam_safeParseJson(resultString);
+      return {
+        caption: result.caption || '',
+        hook: result.hook || '',
+        sub_voice: result.sub_voice || ''
+      };
     } catch (error: any) {
       this.logger.error(`AI rewrite failed: ${error.message}`);
       throw new Error('Lỗi khi AI viết lại kịch bản: ' + error.message);
@@ -642,8 +666,8 @@ YOU MUST RETURN EXACTLY ONE JSON OBJECT WITH THE FOLLOWING STRUCTURE:
    */
   async ztteam_rewriteSafeStoryForMuse(originalContent: string, museFeedback: string): Promise<string> {
     const settings = await this.getSettings();
-    if (!settings.openaiKey && !settings.geminiKey) {
-      throw new Error('Chưa cấu hình API Key AI (OpenAI hoặc Gemini).');
+    if (!settings.openaiKey && !settings.geminiKey && !settings.deepseekKey) {
+      throw new Error('Chưa cấu hình API Key AI (OpenAI, Gemini hoặc DeepSeek).');
     }
 
     const systemPrompt = `You are an elite Hollywood script doctor and video prompt specialist for Muse.ai.
@@ -665,30 +689,13 @@ CRITICAL RULES:
 4. FORMAT: Output ONLY the 3-4 sentence English story ready for video generation narration. No quotes, no intro, no explanation.`;
 
     try {
-      if (settings.activeProvider === 'gemini' && settings.geminiKey) {
-        const text = await this.ztteam_callGeminiWithFallback(
-          settings.geminiKey,
-          `${systemPrompt}\n\nORIGINAL STORY:\n"""\n${originalContent}\n"""`,
-          { temperature: 0.7, maxTokens: 350 }
-        );
-        return (text || '').trim();
-      } else {
-        const OpenAI = require('openai').default;
-        const apiKey = (settings.openaiKey || '').trim();
-        const openai = new OpenAI({ apiKey });
-
-        const response = await openai.chat.completions.create({
-          model: 'gpt-4o-mini',
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: `ORIGINAL STORY:\n"""\n${originalContent}\n"""` },
-          ],
-          max_tokens: 350,
-          temperature: 0.7,
-        });
-
-        return response.choices[0]?.message?.content?.trim() || originalContent;
-      }
+      const text = await this.ztteam_callTextAIWithFailover({
+        systemPrompt,
+        userPrompt: `ORIGINAL STORY:\n"""\n${originalContent}\n"""`,
+        temperature: 0.7,
+        maxTokens: 350,
+      });
+      return text || originalContent;
     } catch (e: any) {
       this.logger.error(`Error rewriting safe story for Muse: ${e.message}`);
       throw new Error(`Lỗi khi AI viết lại kịch bản an toàn: ${e.message}`);
@@ -704,8 +711,7 @@ CRITICAL RULES:
     title: string,
     content: string,
   ): Promise<{ hookHtml: string; plainText: string; paragraphs: string[] }> {
-    const cleanTitle = (title || '').replace(/<[^>]*>?/gm, '').trim();
-    const cleanContent = (content || '').replace(/<[^>]*>?/gm, '').replace(/\s+/g, ' ').trim();
+    const { cleanTitle, cleanContent } = this.ztteam_sanitizeStoryInput(title, content);
 
     const systemPrompt = `PROMPT: VIRAL FACEBOOK STORY HOOK GENERATOR (CONDENSED 3-PARAGRAPH REEL FORMAT)
 You are an expert English-language storyteller specializing in emotionally compelling Facebook story posts for American audiences aged 35–65.
@@ -731,36 +737,11 @@ Story Details:
 "${cleanContent.substring(0, 3500)}"`;
 
     try {
-      const settings = await this.getSettings();
-      let rawResponse = '';
-
-      if (settings.activeProvider === 'gemini' && settings.geminiKey) {
-        rawResponse = await this.ztteam_callGeminiWithFallback(
-          settings.geminiKey,
-          systemPrompt,
-          { temperature: 0.75, maxTokens: 300 }
-        );
-      } else {
-        const OpenAI = require('openai').default;
-        const isDeepseek = settings.activeProvider === 'deepseek' && settings.deepseekKey;
-        const rawKey = isDeepseek ? settings.deepseekKey : settings.openaiKey;
-        const apiKey = (rawKey || '').trim();
-        const baseURL = isDeepseek ? 'https://api.deepseek.com' : undefined;
-        const modelName = isDeepseek ? 'deepseek-chat' : 'gpt-4o-mini';
-
-        if (apiKey) {
-          const openai = new OpenAI({ apiKey, baseURL });
-          const response = await openai.chat.completions.create({
-            model: modelName,
-            messages: [
-              { role: 'user', content: systemPrompt },
-            ],
-            max_tokens: 300,
-            temperature: 0.75,
-          });
-          rawResponse = response.choices[0]?.message?.content || '';
-        }
-      }
+      const rawResponse = await this.ztteam_callTextAIWithFailover({
+        userPrompt: systemPrompt,
+        temperature: 0.75,
+        maxTokens: 350,
+      });
 
       if (rawResponse && rawResponse.trim().length > 30) {
         /** Tách đoạn văn ưu tiên theo ngắt dòng kép, lọc bỏ dòng 'Continue Reading' nếu có */
@@ -796,7 +777,6 @@ Story Details:
 
         if (paragraphs.length >= 1) {
           const finalParagraphs = paragraphs.slice(0, 3).map(p => {
-            // Lọc bỏ 'Continue Reading...' ở đuôi đoạn cuối nếu bị dính
             return p.replace(/\s*Continue Reading[.…]*\s*$/i, '').trim();
           });
           const hookHtml = finalParagraphs.map(p => `<p>${p}</p>`).join('\n');
@@ -815,16 +795,15 @@ Story Details:
   /**
    * ZTTeam: Định dạng nội dung câu chuyện cho Text Story Reel (9:16 Frosted Glass)
    * - Bao gồm 1 câu Hook mở đầu kịch tính trong ngoặc kép (Quote)
-   * - Tiếp theo là 5-6 đoạn văn dày dặn (~250 - 280 từ) bám sát 100% cốt truyện gốc
+   * - Tiếp theo là 3-4 đoạn văn kịch tính (~140 - 165 từ) bám sát 100% cốt truyện gốc
    * - Tự động bọc từ khóa cao trào bằng <span class="hl">...</span>
-   * - Lấp kín card 1575px, để trống đúng ~10% ở đáy màn hình
+   * - Lấp kín card, để trống ~10% ở đáy màn hình
    */
   async ztteam_generateTextStoryCardContent(
     title: string,
     content: string,
   ): Promise<{ hookQuote: string; paragraphs: string[]; plainText: string }> {
-    const cleanTitle = (title || '').replace(/<[^>]*>?/gm, '').trim();
-    const cleanContent = (content || '').replace(/<[^>]*>?/gm, '').replace(/\s+/g, ' ').trim();
+    const { cleanTitle, cleanContent } = this.ztteam_sanitizeStoryInput(title, content);
 
     const systemPrompt = `PROMPT: VIRAL FACEBOOK STORY HOOK GENERATOR
 You are an expert English-language storyteller specializing in emotionally compelling Facebook story posts for American audiences aged 35–65.
@@ -921,39 +900,13 @@ Story Details:
 "${cleanContent.substring(0, 4500)}"`;
 
     try {
-      const settings = await this.getSettings();
-      let rawResponse = '';
-
-      if (settings.activeProvider === 'gemini' && settings.geminiKey) {
-        rawResponse = await this.ztteam_callGeminiWithFallback(
-          settings.geminiKey,
-          systemPrompt,
-          { temperature: 0.75, maxTokens: 600 }
-        );
-      } else {
-        const OpenAI = require('openai').default;
-        const isDeepseek = settings.activeProvider === 'deepseek' && settings.deepseekKey;
-        const rawKey = isDeepseek ? settings.deepseekKey : settings.openaiKey;
-        const apiKey = (rawKey || '').trim();
-        const baseURL = isDeepseek ? 'https://api.deepseek.com' : undefined;
-        const modelName = isDeepseek ? 'deepseek-chat' : 'gpt-4o-mini';
-
-        if (apiKey) {
-          const openai = new OpenAI({ apiKey, baseURL });
-          const response = await openai.chat.completions.create({
-            model: modelName,
-            messages: [
-              { role: 'user', content: systemPrompt },
-            ],
-            max_tokens: 600,
-            temperature: 0.75,
-          });
-          rawResponse = response.choices[0]?.message?.content || '';
-        }
-      }
+      const rawResponse = await this.ztteam_callTextAIWithFailover({
+        userPrompt: systemPrompt,
+        temperature: 0.75,
+        maxTokens: 650,
+      });
 
       if (rawResponse && rawResponse.trim().length > 100) {
-        // Lọc bỏ dòng 'Continue Reading...' hoặc các dòng phân cách/chú thích thừa
         const chunks = rawResponse
           .trim()
           .split(/\n\s*\n/)
@@ -966,12 +919,10 @@ Story Details:
             return p.replace(/\s*Continue Reading[.…]*\s*$/i, '').trim();
           }).filter(p => p.length > 0);
 
-          // Giữ tối đa 4 đoạn kịch tính để vừa khít thẻ kính mờ 9:16
           if (paragraphs.length > 4) {
             paragraphs = paragraphs.slice(0, 4);
           }
 
-          // Kiểm tra highlight, nếu AI quên bọc thẻ <span class="hl"> thì tự động bọc highlight theo regex
           paragraphs = paragraphs.map(p => {
             if (!p.includes('<span class="hl">')) {
               return p.replace(/\b(husband|wife|marriage|hospital|police|secret|truth|money|million|house|car|lawyer|divorce|pain|tears|betrayal|revenge|company|evidence|envelope|will|account)\b/gi, (m) => `<span class="hl">${m}</span>`);
@@ -991,32 +942,56 @@ Story Details:
       this.logger.warn(`AI text story generation warning: ${err.message}. Chuyển sang trích xuất trực tiếp.`);
     }
 
-    /** ZTTeam: Fallback thông minh nếu AI lỗi hoặc không có API key - tự động trích xuất 260 từ từ nội dung gốc */
+    /** ZTTeam: Fallback thông minh theo ranh giới câu nếu tất cả AI provider lỗi */
     return this.ztteam_fallbackTextStoryExtract(cleanTitle, cleanContent);
   }
 
   /**
-   * ZTTeam: Thuật toán fallback trích xuất 150 - 170 từ trực tiếp từ bài viết gốc cho cỡ chữ 47px
+   * ZTTeam: Thuật toán fallback trích xuất 130 - 165 từ theo đúng ranh giới câu (không cắt cụt giữa câu)
    */
   private ztteam_fallbackTextStoryExtract(
     title: string,
     content: string,
   ): { hookQuote: string; paragraphs: string[]; plainText: string } {
-    const hookQuote = title.length > 5 ? `“${title}”` : '“A Story You Need To Hear...”';
-    const rawWords = content.split(/\s+/).filter(w => w.length > 0);
-    const targetWords = rawWords.slice(0, 160);
+    const safeTitle = (title || '').trim();
+    const formattedTitle = safeTitle.length > 5 && safeTitle === safeTitle.toUpperCase()
+      ? safeTitle.charAt(0).toUpperCase() + safeTitle.slice(1).toLowerCase()
+      : safeTitle;
+    const hookQuote = formattedTitle.length > 5 ? `“${formattedTitle}”` : '“A Story You Need To Hear...”';
 
-    /** Chia 160 từ thành 4 đoạn cân đối */
-    const paragraphCount = 4;
-    const chunkSize = Math.ceil(targetWords.length / paragraphCount);
-    const paragraphs: string[] = [];
+    const cleanedBody = (content || '').replace(/\s+/g, ' ').trim();
+    const sentences = cleanedBody.match(/[^.!?]+[.!?]+(?:\s|$)/g) || [];
+    const selectedSentences: string[] = [];
+    let runningWords = 0;
 
-    for (let i = 0; i < targetWords.length; i += chunkSize) {
-      let pText = targetWords.slice(i, i + chunkSize).join(' ');
-      /** Tự động bôi vàng từ khóa bằng regex trên một số từ/cụm từ cảm xúc */
-      pText = pText.replace(/\b(husband|wife|marriage|hospital|police|secret|truth|money|million|house|car|lawyer|divorce|pain|tears|betrayal|revenge|company)\b/gi, (m) => `<span class="hl">${m}</span>`);
-      paragraphs.push(pText);
+    for (const rawSentence of sentences) {
+      const s = rawSentence.trim();
+      if (!s) continue;
+      const wCount = s.split(/\s+/).length;
+      if (runningWords + wCount > 165 && selectedSentences.length >= 3) break;
+      selectedSentences.push(s);
+      runningWords += wCount;
+      if (runningWords >= 135) break;
     }
+
+    let paragraphs: string[] = [];
+    if (selectedSentences.length >= 3) {
+      const targetParas = Math.min(4, selectedSentences.length);
+      const bucketSize = Math.ceil(selectedSentences.length / targetParas);
+      for (let i = 0; i < selectedSentences.length; i += bucketSize) {
+        paragraphs.push(selectedSentences.slice(i, i + bucketSize).join(' '));
+      }
+    } else {
+      const rawWords = cleanedBody.split(/\s+/).filter(w => w.length > 0).slice(0, 155);
+      const chunkSize = Math.max(1, Math.ceil(rawWords.length / 4));
+      for (let i = 0; i < rawWords.length; i += chunkSize) {
+        paragraphs.push(rawWords.slice(i, i + chunkSize).join(' '));
+      }
+    }
+
+    paragraphs = paragraphs
+      .filter(p => p.trim().length > 0)
+      .map(p => p.replace(/\b(husband|wife|marriage|hospital|police|secret|truth|money|million|house|car|lawyer|divorce|pain|tears|betrayal|revenge|company|evidence|envelope|will|account)\b/gi, (m) => `<span class="hl">${m}</span>`));
 
     const plainText = paragraphs.join('\n\n').replace(/<[^>]*>?/gm, '');
     return { hookQuote, paragraphs, plainText };
@@ -1163,44 +1138,18 @@ Return ONLY valid JSON matching this schema without any markdown wrapping or ext
 }`;
 
     try {
-      let rawOutput = '';
-      if (settings.activeProvider === 'gemini' && settings.geminiKey) {
-        rawOutput = await this.ztteam_callGeminiWithFallback(settings.geminiKey, promptText, {
-          jsonMode: true,
-          temperature: 0.2,
-        });
-      } else {
-        const OpenAI = require('openai').default;
-        const isDeepseek = settings.activeProvider === 'deepseek' && settings.deepseekKey;
-        const rawKey = isDeepseek ? settings.deepseekKey : settings.openaiKey;
-        const apiKey = (rawKey || '').trim();
-        const baseURL = isDeepseek ? 'https://api.deepseek.com' : undefined;
-        const modelName = isDeepseek ? 'deepseek-chat' : 'gpt-4o-mini';
+      const rawOutput = await this.ztteam_callTextAIWithFailover({
+        systemPrompt: 'You are a precise JSON-only content classifier.',
+        userPrompt: promptText,
+        jsonMode: true,
+        temperature: 0.2,
+        maxTokens: 150,
+        timeoutMs: 8000,
+      });
 
-        if (!apiKey) throw new Error(`Missing API Key for ${settings.activeProvider}`);
-
-        const openai = new OpenAI({ apiKey, baseURL });
-        const response = await Promise.race([
-          openai.chat.completions.create({
-            model: modelName,
-            messages: [
-              { role: 'system', content: 'You are a precise JSON-only content classifier.' },
-              { role: 'user', content: promptText }
-            ],
-            response_format: { type: 'json_object' },
-            max_tokens: 150,
-            temperature: 0.2,
-          }),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('AI classification timeout (5s)')), 5000))
-        ]) as any;
-
-        rawOutput = response.choices?.[0]?.message?.content?.trim() || '';
-      }
-
-      const cleanJson = rawOutput.replace(/```json/gi, '').replace(/```/g, '').trim();
-      const parsed = JSON.parse(cleanJson);
+      const parsed = this.ztteam_safeParseJson(rawOutput);
       return {
-        isStory: Boolean(parsed.isStory),
+        isStory: parsed.isStory !== undefined ? Boolean(parsed.isStory) : true,
         confidence: Number(parsed.confidence) || 80,
         reason: String(parsed.reason || 'AI phân tích'),
       };

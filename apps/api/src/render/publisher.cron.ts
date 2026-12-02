@@ -43,6 +43,34 @@ export function ztteam_getRandomHookComment(seed?: string): string {
   return HOOK_TEMPLATES[randomIndex];
 }
 
+export function ztteam_getRandomLinkIntro(seed?: string): string {
+  const LINK_INTROS = [
+    'Read the rest of the story here:',
+    'Full article link:',
+    'Catch the complete update here:',
+    'For anyone asking for the full story:',
+    'Here is where the rest picks up:',
+    'Full details available below:',
+    'Continue reading the whole piece:',
+    'You can follow the rest of the story here:',
+    'See how it all wrapped up here:',
+    'Link to the full write-up:',
+    'Finish reading the full version here:',
+    'Full source and details:'
+  ];
+
+  if (seed) {
+    let hash = 0;
+    for (let i = 0; i < seed.length; i++) {
+      hash = (hash << 5) - hash + seed.charCodeAt(i);
+      hash |= 0;
+    }
+    return LINK_INTROS[Math.abs(hash) % LINK_INTROS.length];
+  }
+
+  return LINK_INTROS[Math.floor(Math.random() * LINK_INTROS.length)];
+}
+
 @Injectable()
 export class ZTTeamPublisherCron {
   private readonly logger = new Logger(ZTTeamPublisherCron.name);
@@ -252,7 +280,13 @@ export class ZTTeamPublisherCron {
         /** 5. Phân loại bài đăng Video Reel và Ảnh cho Page này */
         const pageReelsOld = pendingReels.filter(r => r.page_id === pageId);
         const pageImagesWithVideo = pendingImages.filter(i => i.page_id === pageId && i.video_url);
-        const pageImagesOnly = pendingImages.filter(i => i.page_id === pageId && !i.video_url);
+        const pageImagesOnly = pendingImages.filter(
+          i => i.page_id === pageId && !i.video_url && i.video_status !== 'PENDING' && i.video_status !== 'RENDERING'
+        );
+        const thirtyMinutesAgoMs = now.getTime() - 30 * 60 * 1000;
+        const pageImagesFallbackSafe = pageImagesOnly.filter(
+          i => i.video_status === 'NONE' || (i.video_status === 'FAILED' && new Date(i.updated_at).getTime() < thirtyMinutesAgoMs)
+        );
 
         /** Tập hợp tất cả các ứng viên Reel */
         const allAvailableReels = [
@@ -266,23 +300,22 @@ export class ZTTeamPublisherCron {
         let selectedItem: { type: 'reel_legacy' | 'image_reel' | 'image_only'; data: any } | null = null;
 
         if (post_format === 'reel') {
-          /** Cấu hình: Nếu chọn reel thì đăng reel, nếu bài chuẩn bị đăng ko có reel thì đăng ảnh (đảm bảo phải có bài để đăng) */
+          /** Cấu hình Reel: ưu tiên video đã render xong; KHÔNG cướp bài đang PENDING/RENDERING đem đăng ảnh tĩnh */
           if (allAvailableReels.length > 0) {
             selectedItem = allAvailableReels[0];
-          } else if (allAvailableImages.length > 0) {
-            selectedItem = allAvailableImages[0];
-          } else if (pageImagesWithVideo.length > 0) {
-            selectedItem = { type: 'image_only', data: pageImagesWithVideo[0] };
+          } else if (pageImagesFallbackSafe.length > 0) {
+            selectedItem = { type: 'image_only', data: pageImagesFallbackSafe[0] };
           }
         } else if (post_format === 'image') {
           /** Cấu hình: Nếu chọn ảnh thì chắc chắn phải đăng ảnh */
-          if (allAvailableImages.length > 0) {
-            selectedItem = allAvailableImages[0];
+          const pureImageCandidates = pendingImages.filter(i => i.page_id === pageId && !i.video_url);
+          if (pureImageCandidates.length > 0) {
+            selectedItem = { type: 'image_only', data: pureImageCandidates[0] };
           } else if (pageImagesWithVideo.length > 0) {
             selectedItem = { type: 'image_only', data: pageImagesWithVideo[0] };
           }
         } else {
-          /** Cấu hình: Nếu chọn ảnh và reel xen kẽ thì đăng đúng chuẩn, trường hợp reel ko có vẫn đăng ảnh */
+          /** Cấu hình: Nếu chọn ảnh và reel xen kẽ thì đăng đúng chuẩn */
           if (lastPostType === 'reel') {
             /** Lượt trước đăng Reel -> Lượt này đăng Ảnh */
             if (allAvailableImages.length > 0) {
@@ -291,13 +324,11 @@ export class ZTTeamPublisherCron {
               selectedItem = { type: 'image_only', data: pageImagesWithVideo[0] };
             }
           } else {
-            /** Lượt trước đăng Ảnh -> Lượt này đăng Reel. Trường hợp reel ko có vẫn đăng ảnh */
+            /** Lượt trước đăng Ảnh -> Lượt này đăng Reel */
             if (allAvailableReels.length > 0) {
               selectedItem = allAvailableReels[0];
-            } else if (allAvailableImages.length > 0) {
-              selectedItem = allAvailableImages[0];
-            } else if (pageImagesWithVideo.length > 0) {
-              selectedItem = { type: 'image_only', data: pageImagesWithVideo[0] };
+            } else if (pageImagesFallbackSafe.length > 0) {
+              selectedItem = { type: 'image_only', data: pageImagesFallbackSafe[0] };
             }
           }
         }
@@ -421,14 +452,7 @@ export class ZTTeamPublisherCron {
       const isImmediate = page.link_mode === 'immediate';
 
       if (isImmediate && page.add_link_to_caption && reel.wp_post_url) {
-        const prefixes = [
-          '👉 Discover more here:',
-          '🔥 Read the full story:',
-          '📌 Check out the details:',
-          '👇 Full article link:',
-          '🔗 Learn more at:'
-        ];
-        const prefix = prefixes[Math.floor(Math.random() * prefixes.length)];
+        const prefix = ztteam_getRandomLinkIntro(reel.id);
         description = `${prefix} ${trackingLink}\n\n${description}`;
       }
 
@@ -440,14 +464,7 @@ export class ZTTeamPublisherCron {
 
       if (isImmediate && page.add_link_to_comment && reel.wp_post_url && response.id) {
         try {
-          const commentPrefixes = [
-            '👉 Discover more here:',
-            '🔥 Read the full story:',
-            '📌 Check out the details:',
-            '👇 Full article link:',
-            '🔗 Learn more at:'
-          ];
-          const commentPrefix = commentPrefixes[Math.floor(Math.random() * commentPrefixes.length)];
+          const commentPrefix = ztteam_getRandomLinkIntro(`${reel.id}-comment`);
           await this.facebookService.ztteam_publishComment(
             page.fb_page_id,
             response.id,
@@ -605,14 +622,7 @@ export class ZTTeamPublisherCron {
       const isImmediate = page.link_mode === 'immediate';
 
       if (isImmediate && page.add_link_to_caption && image.wp_post_url) {
-        const prefixes = [
-          '👉 Discover more here:',
-          '🔥 Read the full story:',
-          '📌 Check out the details:',
-          '👇 Full article link:',
-          '🔗 Learn more at:'
-        ];
-        const prefix = prefixes[Math.floor(Math.random() * prefixes.length)];
+        const prefix = ztteam_getRandomLinkIntro(image.id);
         caption = `${prefix} ${trackingLink}\n\n${caption}`;
       }
 
@@ -650,14 +660,7 @@ export class ZTTeamPublisherCron {
 
       if (isImmediate && page.add_link_to_comment && image.wp_post_url && fbPostId) {
         try {
-          const commentPrefixes = [
-            '👉 Discover more here:',
-            '🔥 Read the full story:',
-            '📌 Check out the details:',
-            '👇 Full article link:',
-            '🔗 Learn more at:'
-          ];
-          const commentPrefix = commentPrefixes[Math.floor(Math.random() * commentPrefixes.length)];
+          const commentPrefix = ztteam_getRandomLinkIntro(`${image.id}-comment`);
           await this.facebookService.ztteam_publishComment(
             page.fb_page_id,
             fbPostId,
@@ -937,7 +940,8 @@ export class ZTTeamPublisherCron {
             const trackingLink = img.wp_post_url
               ? `${img.wp_post_url}${img.wp_post_url.includes('?') ? '&' : '?'}utm_source=image&utm_medium=${utmMedium}&utm_campaign=${utmCampaign}`
               : '';
-            replyContent = `👉 FULL STORY HERE 👇👇👇\n${trackingLink}`;
+            const intro = ztteam_getRandomLinkIntro(img.id);
+            replyContent = trackingLink ? `${intro}\n${trackingLink}` : '';
           }
 
           if (isExpired5Hours) {
@@ -1224,14 +1228,7 @@ export class ZTTeamPublisherCron {
         if (trackingLink) {
           // Gắn vào comment
           if (targetPos === 'comment' || targetPos === 'both') {
-            const commentPrefixes = [
-              '👉 Read the full story here:',
-              '🔥 Full details and story link below:',
-              '👇 Read the full episode here:',
-              '✨ Full story available here:',
-              '📌 Click to read the full story:'
-            ];
-            const prefix = commentPrefixes[Math.floor(Math.random() * commentPrefixes.length)];
+            const prefix = ztteam_getRandomLinkIntro(`${item.id}-comment`);
             await this.facebookService.ztteam_publishComment(page.fb_page_id, postId, `${prefix} ${trackingLink}`);
           }
 
@@ -1239,7 +1236,8 @@ export class ZTTeamPublisherCron {
           if (targetPos === 'caption' || targetPos === 'both') {
             const currentDesc = metric?.description || item.ai_caption || '';
             if (!currentDesc.includes(trackingLink)) {
-              const updatedDesc = `${currentDesc}\n\n👉 Full Story: ${trackingLink}`.trim();
+              const captionPrefix = ztteam_getRandomLinkIntro(`${item.id}-caption`);
+              const updatedDesc = `${currentDesc}\n\n${captionPrefix} ${trackingLink}`.trim();
               await this.facebookService.ztteam_updateVideoDescription(page.fb_page_id, postId, updatedDesc);
             }
           }

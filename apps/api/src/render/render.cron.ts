@@ -74,11 +74,22 @@ export class ZTTeamRenderCron implements OnApplicationBootstrap {
    */
   private async ztteam_autoRenderPendingVideos() {
     try {
+      const staleCutoff = new Date(Date.now() - 15 * 60 * 1000);
+      await this.prisma.ztteam_images.updateMany({
+        where: {
+          is_posted: false,
+          video_status: 'RENDERING',
+          updated_at: { lt: staleCutoff },
+        },
+        data: { video_status: 'PENDING' },
+      });
+
       const startTime = Date.now();
       const maxDurationMs = 50 * 1000;
       let renderedInBatch = 0;
+      let attempts = 0;
 
-      while (Date.now() - startTime < maxDurationMs) {
+      while (Date.now() - startTime < maxDurationMs && renderedInBatch < 3 && attempts < 5) {
         /** ZTTeam: Chỉ tự động render Hook Video cho các Page cấu hình hook_image hoặc text_story. TUYỆT ĐỐI không chạm vào bài của Page Muse! */
         const pendingImages = await this.prisma.ztteam_images.findMany({
           where: {
@@ -101,6 +112,7 @@ export class ZTTeamRenderCron implements OnApplicationBootstrap {
 
         if (pendingImages.length === 0) break;
 
+        attempts++;
         const img = pendingImages[0];
         try {
           const res = await this.hookVideoService.ztteam_renderHookVideo(img.id);
@@ -109,7 +121,9 @@ export class ZTTeamRenderCron implements OnApplicationBootstrap {
             this.logger.log(`[Auto Hook Video Worker] Render thành công video cho bài ${img.id} (Page: ${img.page?.name || 'Manual Studio'}): ${res.videoUrl}`);
           } else {
             this.logger.warn(`[Auto Hook Video Worker] Render bài ${img.id} trả về lỗi: ${res.error}`);
-            break;
+            if (res.error?.includes('đang được render')) {
+              break;
+            }
           }
         } catch (err: any) {
           this.logger.error(`[Auto Hook Video Worker] Lỗi render bài ${img.id}: ${err.message}`);
