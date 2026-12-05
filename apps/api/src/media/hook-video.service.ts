@@ -444,6 +444,43 @@ export class ZTTeamHookVideoService {
       ].filter(p => p && fs.existsSync(p));
 
       let sourceImagePath = localImageCandidates[0];
+      if (!sourceImagePath && engine !== 'text_story' && imageRecord.wp_post_url) {
+        try {
+          const wpPageRes = await axios.get(imageRecord.wp_post_url, {
+            timeout: 10000,
+            maxRedirects: 5,
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            },
+          });
+          const html = String(wpPageRes.data || '');
+          const ogMatch = html.match(/<meta[^>]+(?:property|name)=["']og:image["'][^>]+content=["']([^"']+)["']/i)
+            || html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']og:image["']/i);
+          const ogUrl = ogMatch?.[1];
+          if (ogUrl && /^https?:\/\//i.test(ogUrl)) {
+            const imgRes = await axios.get(ogUrl, {
+              responseType: 'arraybuffer',
+              timeout: 12000,
+              maxRedirects: 5,
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+              },
+            });
+            const imgBuf = Buffer.from(imgRes.data);
+            if (imgBuf.length > 1024) {
+              const recoveredDir = ztteam_getImagesPath(imageId);
+              if (!fs.existsSync(recoveredDir)) fs.mkdirSync(recoveredDir, { recursive: true });
+              const recoveredPath = path.join(recoveredDir, 'output.png');
+              fs.writeFileSync(recoveredPath, imgBuf);
+              sourceImagePath = recoveredPath;
+              this.logger.log(`[Hook Recovery] Đã khôi phục ảnh nguồn từ WP cho ${imageId}: ${ogUrl}`);
+            }
+          }
+        } catch (recErr: any) {
+          this.logger.warn(`[Hook Recovery] Không thể khôi phục ảnh từ WP cho ${imageId}: ${recErr.message}`);
+        }
+      }
+
       if (!sourceImagePath && engine !== 'text_story') {
         throw new Error('Không tìm thấy file ảnh gốc để render video');
       }

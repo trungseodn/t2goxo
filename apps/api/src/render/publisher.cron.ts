@@ -575,6 +575,16 @@ export class ZTTeamPublisherCron {
     this.logger.log(`Auto-publishing image ${image.id} to page ${page.name} (forceImageOnly: ${forceImageOnly})...`);
 
     try {
+      let absoluteVideoPath = '';
+      if (image.video_url && !forceImageOnly) {
+        if (image.video_url.startsWith('/storage/')) {
+          absoluteVideoPath = path.join(ztteam_getStorageRoot(), image.video_url.replace(/^\/storage\//, ''));
+        } else {
+          absoluteVideoPath = path.join(ztteam_getStorageRoot(), image.video_url.replace(/^[/\\]+/, ''));
+        }
+      }
+      const hasValidVideo = Boolean(absoluteVideoPath && fs.existsSync(absoluteVideoPath));
+
       let absoluteImagePath = ztteam_getImagesPath(image.id, 'output.png');
 
       /** Fallback to image.image_url if output.png is not in standard dir */
@@ -592,8 +602,8 @@ export class ZTTeamPublisherCron {
         }
       }
 
-      if (!fs.existsSync(absoluteImagePath)) {
-        this.logger.warn(`File ảnh không tồn tại trên server: ${absoluteImagePath}`);
+      if (!hasValidVideo && !fs.existsSync(absoluteImagePath)) {
+        this.logger.warn(`File ảnh và video đều không tồn tại trên server: ${absoluteImagePath}`);
         await this.prisma.ztteam_images.update({
           where: { id: image.id },
           data: {
@@ -627,29 +637,14 @@ export class ZTTeamPublisherCron {
       }
 
       let fbPostId: string;
-      /** ZTTeam: Nếu bài viết đã tạo Video Reel và không bắt buộc chỉ đăng ảnh, ưu tiên xuất bản Reel/Video lên Facebook */
-      if (image.video_url && !forceImageOnly) {
-        let absoluteVideoPath = '';
-        if (image.video_url.startsWith('/storage/')) {
-          absoluteVideoPath = path.join(ztteam_getStorageRoot(), image.video_url.replace(/^\/storage\//, ''));
-        } else {
-          absoluteVideoPath = path.join(ztteam_getStorageRoot(), image.video_url.replace(/^[/\\]+/, ''));
-        }
-
-        if (fs.existsSync(absoluteVideoPath)) {
-          const response = await this.facebookService.ztteam_publishReel(
-            page.fb_page_id,
-            absoluteVideoPath,
-            caption
-          );
-          fbPostId = response.id;
-        } else {
-          fbPostId = await this.facebookService.ztteam_publishPhoto(
-            page.fb_page_id,
-            absoluteImagePath,
-            caption
-          );
-        }
+      /** ZTTeam: Nếu bài viết đã tạo Video Reel hợp lệ và không bắt buộc chỉ đăng ảnh, ưu tiên xuất bản Reel/Video lên Facebook */
+      if (hasValidVideo) {
+        const response = await this.facebookService.ztteam_publishReel(
+          page.fb_page_id,
+          absoluteVideoPath,
+          caption
+        );
+        fbPostId = response.id;
       } else {
         fbPostId = await this.facebookService.ztteam_publishPhoto(
           page.fb_page_id,
