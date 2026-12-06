@@ -13,6 +13,8 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
   private readonly logger = new Logger(ZTTeamCrawlerCron.name);
   private rssParser: Parser;
   private isRunning = false;
+  private runningStartedAt: number | null = null;
+  private runSeq = 0;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -26,6 +28,20 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
       },
+    });
+  }
+
+  private ztteam_withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    return Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Timeout after ${timeoutMs}ms (${label})`));
+        }, timeoutMs);
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
     });
   }
 
@@ -43,11 +59,23 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
     if (process.env.ENABLE_AUTO_CRON === 'false') {
       return;
     }
+    const STALE_LOCK_MS = 10 * 60 * 1000;
     if (this.isRunning) {
-      this.logger.warn('Crawler cron is already running, skipping this tick');
-      return;
+      const elapsedMs = this.runningStartedAt ? Date.now() - this.runningStartedAt : 0;
+      if (elapsedMs > STALE_LOCK_MS) {
+        this.logger.error(
+          `[Watchdog] Crawler cron đã bị kẹt ${Math.round(elapsedMs / 60000)} phút (>10m). Tự động mở khóa để khôi phục chu trình cào!`
+        );
+        this.isRunning = false;
+        this.runningStartedAt = null;
+      } else {
+        this.logger.warn('Crawler cron is already running, skipping this tick');
+        return;
+      }
     }
+    const runId = ++this.runSeq;
     this.isRunning = true;
+    this.runningStartedAt = Date.now();
     this.logger.log('Starting Auto-Crawler Cron...');
 
     try {
@@ -57,9 +85,11 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
         take: 50, /** Batch limit */
       });
 
+      const dueSources: Array<{ source: any; lastCrawlMs: number }> = [];
+
       for (const source of sources) {
         if (!source.target_site) continue;
-        
+
         /** Determine the interval in milliseconds based on frequency_cron */
         let intervalMs = 0;
         switch (source.frequency_cron) {
@@ -82,26 +112,46 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
           orderBy: { created_at: 'desc' }
         });
 
+        const lastCrawlMs = lastCrawl ? new Date(lastCrawl.created_at).getTime() : 0;
         if (lastCrawl) {
-          const timeSinceLastCrawl = Date.now() - new Date(lastCrawl.created_at).getTime();
+          const timeSinceLastCrawl = Date.now() - lastCrawlMs;
           if (timeSinceLastCrawl < intervalMs) {
             this.logger.debug(`Skipping source ${source.source_url} (Crawled recently. Next run in ${Math.round((intervalMs - timeSinceLastCrawl) / 60000)} mins)`);
             continue;
           }
         }
 
+        dueSources.push({ source, lastCrawlMs });
+      }
+
+      /** Ưu tiên quét các nguồn lâu nhất chưa được quét trước để không nguồn nào bị đói lượt */
+      dueSources.sort((a, b) => a.lastCrawlMs - b.lastCrawlMs);
+
+      for (const { source } of dueSources) {
+        if (this.runSeq !== runId) {
+          this.logger.warn('[Watchdog] Phiên crawler cũ đã bị thay thế, dừng vòng lặp cũ.');
+          break;
+        }
         this.logger.log(`Crawling source: ${source.source_url} for site: ${source.target_site.wp_url}`);
-        
+
         try {
-          await this.ztteam_crawlSource(source);
+          await this.ztteam_withTimeout(
+            this.ztteam_crawlSource(source),
+            4 * 60 * 1000,
+            `crawlSource ${source.source_url}`
+          );
         } catch (error: any) {
-          this.logger.error(`Failed to crawl source ${source.id}: ${error.message}`);
+          this.logger.error(`Failed or timed out crawling source ${source.id} (${source.source_url}): ${error.message}`);
+          await this.ztteam_markSourceSyncTime(source.id);
         }
       }
     } catch (error: any) {
       this.logger.error(`Crawler cron failed: ${error.message}`);
     } finally {
-      this.isRunning = false;
+      if (this.runSeq === runId) {
+        this.isRunning = false;
+        this.runningStartedAt = null;
+      }
       this.logger.log('Auto-Crawler Cron finished.');
     }
   }
@@ -326,28 +376,45 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
               this.logger.log(`[Trang ${p}/${maxScanPages}] Thử quét URL ứng viên: ${candUrl}`);
               visitedPageUrls.add(candUrl);
 
-              const pageData = await this.ztteam_extractArticleLinksFromPage(candUrl, source, p);
-              if (pageData.articles.length > 0) {
-                targetPageUrl = candUrl;
-                pageArticles = pageData.articles;
-                if (pageData.nextPageUrl) queuedNextPageUrl = pageData.nextPageUrl;
-                if (pageData.allPageUrls && pageData.allPageUrls.length > 0) {
-                  explicitPageLinks = Array.from(new Set([...explicitPageLinks, ...pageData.allPageUrls]));
+              try {
+                const pageData = await this.ztteam_withTimeout(
+                  this.ztteam_extractArticleLinksFromPage(candUrl, source, p),
+                  45000,
+                  `extractPage ${candUrl}`
+                );
+                if (pageData.articles.length > 0) {
+                  targetPageUrl = candUrl;
+                  pageArticles = pageData.articles;
+                  if (pageData.nextPageUrl) queuedNextPageUrl = pageData.nextPageUrl;
+                  if (pageData.allPageUrls && pageData.allPageUrls.length > 0) {
+                    explicitPageLinks = Array.from(new Set([...explicitPageLinks, ...pageData.allPageUrls]));
+                  }
+                  if (pageData.loadMoreData) detectedLoadMoreData = pageData.loadMoreData;
+                  break;
                 }
-                if (pageData.loadMoreData) detectedLoadMoreData = pageData.loadMoreData;
-                break;
+              } catch (pageErr: any) {
+                this.logger.warn(`[Trang ${p}/${maxScanPages}] Bỏ qua URL ứng viên bị treo/lỗi (${candUrl}): ${pageErr.message}`);
               }
             }
           } else {
             this.logger.log(`[Trang ${p}/${maxScanPages}] Đang quét URL phân trang: ${targetPageUrl}`);
             visitedPageUrls.add(targetPageUrl);
-            const pageData = await this.ztteam_extractArticleLinksFromPage(targetPageUrl, source, p);
-            pageArticles = pageData.articles;
-            if (pageData.nextPageUrl) queuedNextPageUrl = pageData.nextPageUrl;
-            if (pageData.allPageUrls && pageData.allPageUrls.length > 0) {
-              explicitPageLinks = Array.from(new Set([...explicitPageLinks, ...pageData.allPageUrls]));
+            try {
+              const pageData = await this.ztteam_withTimeout(
+                this.ztteam_extractArticleLinksFromPage(targetPageUrl, source, p),
+                45000,
+                `extractPage ${targetPageUrl}`
+              );
+              pageArticles = pageData.articles;
+              if (pageData.nextPageUrl) queuedNextPageUrl = pageData.nextPageUrl;
+              if (pageData.allPageUrls && pageData.allPageUrls.length > 0) {
+                explicitPageLinks = Array.from(new Set([...explicitPageLinks, ...pageData.allPageUrls]));
+              }
+              if (pageData.loadMoreData) detectedLoadMoreData = pageData.loadMoreData;
+            } catch (pageErr: any) {
+              this.logger.warn(`[Trang ${p}/${maxScanPages}] Trang phân trang bị timeout/lỗi (${targetPageUrl}): ${pageErr.message}. Dừng quét phân trang nguồn này.`);
+              break;
             }
-            if (pageData.loadMoreData) detectedLoadMoreData = pageData.loadMoreData;
           }
         }
       }
@@ -460,14 +527,18 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
           continue;
         }
 
-        const result = await this.crawlerService.ztteam_crawlAndPublishStory({
-          sourceId: source.id,
-          sourceUrl: url,
-          targetSiteId: source.target_site_id,
-          sourceCategory: source.source_category,
-          keepContentImages,
-          filterNonStories,
-        });
+        const result = await this.ztteam_withTimeout(
+          this.crawlerService.ztteam_crawlAndPublishStory({
+            sourceId: source.id,
+            sourceUrl: url,
+            targetSiteId: source.target_site_id,
+            sourceCategory: source.source_category,
+            keepContentImages,
+            filterNonStories,
+          }),
+          120000,
+          `crawlAndPublishStory ${url}`
+        );
 
         await this.prisma.ztteam_crawl_history.upsert({
           where: { source_id_url: { source_id: source.id, url } },

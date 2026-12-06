@@ -50,10 +50,76 @@ export class ZTTeamFetcherService {
     });
   }
 
+  private ztteam_withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string, onTimeout?: () => void): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    return Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => {
+          try {
+            onTimeout?.();
+          } catch {}
+          reject(new Error(`Timeout after ${timeoutMs}ms (${label})`));
+        }, timeoutMs);
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
+  private async ztteam_fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs: number = 15000): Promise<Response> {
+    const controller = new AbortController();
+    return this.ztteam_withTimeout(
+      fetch(url, { ...init, signal: controller.signal }),
+      timeoutMs,
+      `fetch ${url}`,
+      () => controller.abort(),
+    );
+  }
+
+  private async ztteam_readTextWithTimeout(response: Response, timeoutMs: number, url: string): Promise<string> {
+    return this.ztteam_withTimeout(
+      response.text(),
+      timeoutMs,
+      `readText ${url}`,
+      () => {
+        try {
+          response.body?.cancel();
+        } catch {}
+      },
+    );
+  }
+
+  private async ztteam_readJsonWithTimeout(response: Response, timeoutMs: number, url: string): Promise<any> {
+    return this.ztteam_withTimeout(
+      response.json(),
+      timeoutMs,
+      `readJson ${url}`,
+      () => {
+        try {
+          response.body?.cancel();
+        } catch {}
+      },
+    );
+  }
+
+  private async ztteam_readBufferWithTimeout(response: Response, timeoutMs: number, url: string): Promise<Buffer> {
+    const ab = await this.ztteam_withTimeout(
+      response.arrayBuffer(),
+      timeoutMs,
+      `readBuffer ${url}`,
+      () => {
+        try {
+          response.body?.cancel();
+        } catch {}
+      },
+    );
+    return Buffer.from(ab);
+  }
+
   async ztteam_fetchHtml(url: string): Promise<string> {
     try {
-      const response = await fetch(url, {
-        signal: AbortSignal.timeout(15000), /** 15 seconds timeout */
+      const response = await this.ztteam_fetchWithTimeout(url, {
         headers: {
           "User-Agent":
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -69,13 +135,13 @@ export class ZTTeamFetcherService {
           "Sec-Fetch-User": "?1",
           "Upgrade-Insecure-Requests": "1",
         },
-      });
+      }, 15000);
 
       if (!response.ok) {
         throw new Error(`HTTP Error: ${response.status}`);
       }
 
-      return response.text();
+      return await this.ztteam_readTextWithTimeout(response, 15000, url);
     } catch (error: any) {
       this.logger.error(`Failed to fetch HTML from ${url}`, error.stack);
       throw new HttpException(`Cannot fetch URL: ${error.message}`, HttpStatus.BAD_REQUEST);
@@ -1137,18 +1203,17 @@ export class ZTTeamFetcherService {
   async ztteam_fetchViaBypassProxy(url: string): Promise<ZTTeamFetchResult> {
     this.logger.log(`Attempting bypass proxy fetch for geo-blocked/protected URL: ${url}`);
     const proxyUrl = `https://r.jina.ai/${url}`;
-    const response = await fetch(proxyUrl, {
-      signal: AbortSignal.timeout(25000),
+    const response = await this.ztteam_fetchWithTimeout(proxyUrl, {
       headers: {
         Accept: 'application/json',
       },
-    });
+    }, 25000);
 
     if (!response.ok) {
       throw new Error(`Proxy bypass failed with status: ${response.status}`);
     }
 
-    const rawBody = await response.text();
+    const rawBody = await this.ztteam_readTextWithTimeout(response, 20000, proxyUrl);
     let text = rawBody;
     let title = '';
     let proxySiteName: string | null = null;
@@ -1688,15 +1753,13 @@ export class ZTTeamFetcherService {
     this.logger.log(`Extracting article links via bypass proxy for category: ${categoryUrl}`);
     try {
       const proxyUrl = `https://r.jina.ai/${categoryUrl}`;
-      const response = await fetch(proxyUrl, {
-        signal: AbortSignal.timeout(25000),
-      });
+      const response = await this.ztteam_fetchWithTimeout(proxyUrl, {}, 25000);
 
       if (!response.ok) {
         throw new Error(`Proxy category fetch failed with status: ${response.status}`);
       }
 
-      const text = await response.text();
+      const text = await this.ztteam_readTextWithTimeout(response, 20000, proxyUrl);
       const baseDomain = this.ztteam_extractDomain(categoryUrl);
       const articleUrls = new Set<string>();
 
@@ -1750,29 +1813,26 @@ export class ZTTeamFetcherService {
 
       this.logger.log(`Downloading source original image for "${storyTitle}": ${imageUrl}`);
 
-      let response = await fetch(imageUrl, {
-        signal: AbortSignal.timeout(20000),
+      let activeUrl = imageUrl;
+      let response = await this.ztteam_fetchWithTimeout(imageUrl, {
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
           Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
         },
-      });
+      }, 20000);
 
       if (!response.ok) {
         this.logger.warn(`Direct image download returned status ${response.status}. Retrying via proxy wsrv.nl...`);
-        const proxyUrl = `https://wsrv.nl/?url=${encodeURIComponent(imageUrl)}`;
-        response = await fetch(proxyUrl, {
-          signal: AbortSignal.timeout(25000),
-        });
+        activeUrl = `https://wsrv.nl/?url=${encodeURIComponent(imageUrl)}`;
+        response = await this.ztteam_fetchWithTimeout(activeUrl, {}, 25000);
       }
 
       if (!response.ok) {
         throw new Error(`HTTP error ${response.status} when downloading image`);
       }
 
-      const arrayBuffer = await response.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
+      const buffer = await this.ztteam_readBufferWithTimeout(response, 20000, activeUrl);
 
       if (buffer.length < 1000) {
         throw new Error('Downloaded image file is too small or corrupted (< 1KB)');
@@ -2031,14 +2091,13 @@ export class ZTTeamFetcherService {
       const endpoint = `${u.origin}/wp-json/wp/v2/posts?page=${pageNum}&per_page=${perPage}&_fields=id,link,title`;
       this.logger.log(`[WP REST API] Đang lấy bài viết: ${endpoint}`);
 
-      const response = await fetch(endpoint, {
-        signal: AbortSignal.timeout(15000),
+      const response = await this.ztteam_fetchWithTimeout(endpoint, {
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
           Accept: 'application/json',
         },
-      });
+      }, 15000);
 
       if (!response.ok) {
         return null;
@@ -2047,7 +2106,7 @@ export class ZTTeamFetcherService {
       const totalPagesHeader = response.headers.get('x-wp-totalpages');
       const totalPages = totalPagesHeader ? parseInt(totalPagesHeader, 10) : 1;
 
-      const posts = await response.json();
+      const posts = await this.ztteam_readJsonWithTimeout(response, 15000, endpoint);
       if (!Array.isArray(posts) || posts.length === 0) {
         return { articles: [], postTitles: {}, totalPages };
       }
@@ -2087,7 +2146,11 @@ export class ZTTeamFetcherService {
 
     try {
       this.logger.log(`[RSS Feed] Đang bóc tách feed: ${targetUrl} (Trang ${pageNum})`);
-      const feed = await this.rssParser.parseURL(targetUrl);
+      const feed = await this.ztteam_withTimeout(
+        this.rssParser.parseURL(targetUrl),
+        15000,
+        `rss.parseURL ${targetUrl}`
+      );
       if (feed && feed.items && feed.items.length > 0) {
         for (const item of feed.items) {
           if (item.link) {
@@ -2103,7 +2166,11 @@ export class ZTTeamFetcherService {
       try {
         const altUrl = pageNum > 1 ? `${feedUrl.replace(/\/+$/, '')}/feed/?paged=${pageNum}` : feedUrl;
         const xml = await this.ztteam_fetchHtml(altUrl);
-        const parsedFeed = await this.rssParser.parseString(xml);
+        const parsedFeed = await this.ztteam_withTimeout(
+          this.rssParser.parseString(xml),
+          10000,
+          `rss.parseString ${altUrl}`
+        );
         if (parsedFeed && parsedFeed.items) {
           for (const item of parsedFeed.items) {
             if (item.link) {
@@ -2142,9 +2209,8 @@ export class ZTTeamFetcherService {
       }
 
       this.logger.log(`[Load More AJAX] Gọi endpoint: ${ajaxUrl} trang ${pageNum} với action=${action}`);
-      const response = await fetch(ajaxUrl, {
+      const response = await this.ztteam_fetchWithTimeout(ajaxUrl, {
         method: 'POST',
-        signal: AbortSignal.timeout(15000),
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
           'X-Requested-With': 'XMLHttpRequest',
@@ -2152,11 +2218,11 @@ export class ZTTeamFetcherService {
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
         },
         body: params.toString(),
-      });
+      }, 15000);
 
       if (!response.ok) return [];
 
-      const rawText = await response.text();
+      const rawText = await this.ztteam_readTextWithTimeout(response, 15000, ajaxUrl);
       let htmlToParse = rawText;
       try {
         const json = JSON.parse(rawText);

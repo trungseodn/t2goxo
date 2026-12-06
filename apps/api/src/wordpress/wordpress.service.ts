@@ -79,6 +79,7 @@ export class ZTTeamWordpressService {
 
       const response = await firstValueFrom(
         this.httpService.get(`${cleanUrl}/wp-json/wp/v2/users/me`, {
+          timeout: 20000,
           headers: {
             Authorization: authHeader,
           },
@@ -223,6 +224,7 @@ export class ZTTeamWordpressService {
     try {
       const response = await firstValueFrom(
         this.httpService.post(`${wpUrl}/wp-json/wp/v2/media`, buffer, {
+          timeout: 30000,
           headers: {
             Authorization: authHeader,
             'Content-Disposition': `attachment; filename="${filename}"`,
@@ -248,6 +250,7 @@ export class ZTTeamWordpressService {
     try {
       await firstValueFrom(
         this.httpService.delete(`${wpUrl}/wp-json/wp/v2/media/${mediaId}?force=true`, {
+          timeout: 20000,
           headers: { Authorization: authHeader }
         })
       );
@@ -271,6 +274,7 @@ export class ZTTeamWordpressService {
           `${wpUrl}/wp-json/wp/v2/posts/${postId}`,
           { featured_media: featuredMediaId },
           {
+            timeout: 20000,
             headers: {
               Authorization: authHeader,
               'Content-Type': 'application/json'
@@ -294,6 +298,7 @@ export class ZTTeamWordpressService {
     try {
       await firstValueFrom(
         this.httpService.delete(`${wpUrl}/wp-json/wp/v2/posts/${postId}?force=true`, {
+          timeout: 20000,
           headers: { Authorization: authHeader }
         })
       );
@@ -393,6 +398,7 @@ export class ZTTeamWordpressService {
       /** 1. Check if post with same title already exists */
       const searchResponse = await firstValueFrom(
         this.httpService.get(`${cleanUrl}/wp-json/wp/v2/posts`, {
+          timeout: 20000,
           headers: { Authorization: authHeader },
           params: { search: data.title, status: 'any' }
         })
@@ -408,6 +414,7 @@ export class ZTTeamWordpressService {
             `${cleanUrl}/wp-json/wp/v2/posts/${existingPost.id}`,
             payload,
             {
+              timeout: 30000,
               headers: {
                 Authorization: authHeader,
                 'Content-Type': 'application/json'
@@ -422,6 +429,7 @@ export class ZTTeamWordpressService {
             `${cleanUrl}/wp-json/wp/v2/posts`,
             payload,
             {
+              timeout: 30000,
               headers: {
                 Authorization: authHeader,
                 'Content-Type': 'application/json'

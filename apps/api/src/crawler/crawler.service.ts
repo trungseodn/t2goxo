@@ -239,28 +239,66 @@ export class ZTTeamCrawlerService {
       const eligiblePages = candidatePages.filter(p => !usedPageIds.has(p.id));
 
       if (eligiblePages.length > 0) {
-        /** Strict Round-Robin: Pick the page that received a post least recently (oldest or null created_at) */
+        /** Queue-Balanced Selection: Luôn ưu tiên Fanpage đang có số bài chờ đăng (is_posted = false) nhỏ nhất (0 -> 1 -> 2 -> ...) */
         let chosenPage = eligiblePages[0];
+        let minQueued = 0;
+        let maxQueued = 0;
+
         if (eligiblePages.length > 1) {
-          const pageLastAssigned = await Promise.all(
-            eligiblePages.map(async (p) => {
-              const lastImage = await this.prisma.ztteam_images.findFirst({
-                where: { page_id: p.id },
-                orderBy: { created_at: 'desc' },
-                select: { created_at: true }
-              });
-              return {
-                page: p,
-                lastTime: lastImage?.created_at ? new Date(lastImage.created_at).getTime() : 0,
-              };
-            })
-          );
-          /** Sắp xếp tăng dần theo lastTime: Page nào có lastTime nhỏ nhất (lâu nhất chưa nhận bài) sẽ đứng đầu */
-          pageLastAssigned.sort((a, b) => a.lastTime - b.lastTime);
-          chosenPage = pageLastAssigned[0].page;
+          const eligibleIds = eligiblePages.map((p) => p.id);
+          const pendingStatuses = ['QUEUED', 'RENDERING', 'COMPLETED'];
+
+          const [pendingImageGroups, pendingReelGroups, lastAssignedGroups] = await Promise.all([
+            this.prisma.ztteam_images.groupBy({
+              by: ['page_id'],
+              where: {
+                page_id: { in: eligibleIds },
+                is_posted: false,
+                status: { in: pendingStatuses },
+              },
+              _count: { _all: true },
+            }),
+            this.prisma.ztteam_reels.groupBy({
+              by: ['page_id'],
+              where: {
+                page_id: { in: eligibleIds },
+                is_posted: false,
+                status: { in: pendingStatuses },
+              },
+              _count: { _all: true },
+            }),
+            this.prisma.ztteam_images.groupBy({
+              by: ['page_id'],
+              where: { page_id: { in: eligibleIds } },
+              _max: { created_at: true },
+            }),
+          ]);
+
+          const queuedCountMap = new Map<string, number>();
+          for (const g of pendingImageGroups) {
+            if (g.page_id) queuedCountMap.set(g.page_id, (queuedCountMap.get(g.page_id) || 0) + (g._count?._all || 0));
+          }
+          for (const g of pendingReelGroups) {
+            if (g.page_id) queuedCountMap.set(g.page_id, (queuedCountMap.get(g.page_id) || 0) + (g._count?._all || 0));
+          }
+
+          const lastAssignedMap = new Map<string, number>();
+          for (const g of lastAssignedGroups) {
+            if (g.page_id && g._max?.created_at) {
+              lastAssignedMap.set(g.page_id, new Date(g._max.created_at).getTime());
+            }
+          }
+
+          const picked = this.ztteam_pickLowestQueuePage(eligiblePages, queuedCountMap, lastAssignedMap);
+          chosenPage = picked.chosenPage;
+          minQueued = picked.minQueued;
+          maxQueued = picked.maxQueued;
         }
+
         targetPages.push(chosenPage);
-        this.logger.log(`[Round-Robin] Assigned story #${wpResult.id} exclusively to Page: ${chosenPage.name} (${chosenPage.id})`);
+        this.logger.log(
+          `[Queue-Balanced] Assigned story #${wpResult.id} exclusively to Page: ${chosenPage.name} (${chosenPage.id}) [queued=${minQueued}, maxQueued=${maxQueued}]`
+        );
       } else if (candidatePages.length === 0) {
         /**
          * ZTTeam: Nguồn cào này không có Fanpage nào liên kết active.
@@ -591,6 +629,38 @@ export class ZTTeamCrawlerService {
       : `${chosenCommentIntro}\n${wpPostUrl}`;
 
     return { fanpageCaption, firstCommentText };
+  }
+
+  /**
+   * ZTTeam: Chọn Fanpage có số bài chờ đăng nhỏ nhất (0 -> 1 -> 2 -> ...),
+   * không tiếp tục đổ bài vào các Page đang tồn nhiều bài cho đến khi cả dàn bằng nhau.
+   */
+  public ztteam_pickLowestQueuePage<T extends { id: string }>(
+    eligiblePages: T[],
+    queuedCountMap: Map<string, number>,
+    lastAssignedMap: Map<string, number>,
+  ): { chosenPage: T; minQueued: number; maxQueued: number } {
+    const ranked = eligiblePages.map((page) => ({
+      page,
+      queuedCount: queuedCountMap.get(page.id) ?? 0,
+      lastAssignedAt: lastAssignedMap.get(page.id) ?? 0,
+    }));
+
+    ranked.sort((a, b) => {
+      if (a.queuedCount !== b.queuedCount) {
+        return a.queuedCount - b.queuedCount;
+      }
+      if (a.lastAssignedAt !== b.lastAssignedAt) {
+        return a.lastAssignedAt - b.lastAssignedAt;
+      }
+      return a.page.id.localeCompare(b.page.id);
+    });
+
+    return {
+      chosenPage: ranked[0].page,
+      minQueued: ranked[0].queuedCount,
+      maxQueued: ranked[ranked.length - 1].queuedCount,
+    };
   }
 
   async ztteam_createSource(siteId: string, data: { sourceUrl: string; sourceCategory: string; frequencyCron: string; addLinkToComment?: boolean; batchSize?: number; keepContentImages?: boolean; maxScanPages?: number; filterNonStories?: boolean }) {
