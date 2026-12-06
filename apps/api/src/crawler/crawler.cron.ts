@@ -134,13 +134,15 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
         }
         this.logger.log(`Crawling source: ${source.source_url} for site: ${source.target_site.wp_url}`);
 
+        const sourceAbort = new AbortController();
         try {
           await this.ztteam_withTimeout(
-            this.ztteam_crawlSource(source),
+            this.ztteam_crawlSource(source, false, sourceAbort.signal),
             4 * 60 * 1000,
             `crawlSource ${source.source_url}`
           );
         } catch (error: any) {
+          sourceAbort.abort();
           this.logger.error(`Failed or timed out crawling source ${source.id} (${source.source_url}): ${error.message}`);
           await this.ztteam_markSourceSyncTime(source.id);
         }
@@ -248,7 +250,8 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
    */
   public async ztteam_crawlSource(
     source: any,
-    isManualTrigger = false
+    isManualTrigger = false,
+    signal?: AbortSignal,
   ): Promise<{ processedCount: number; freshFoundCount: number; scannedPagesCount: number }> {
     let maxArticlesPerCycle = 1;
     let maxScanPages = 50; // Mặc định quét sâu tối đa 50 trang phân trang
@@ -291,6 +294,10 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
     );
 
     for (let p = 1; p <= maxScanPages; p++) {
+      if (signal?.aborted) {
+        this.logger.warn(`[Abort] Nguồn ${source.source_url} đã hết thời gian tối đa, dừng vòng lặp phân trang.`);
+        return { processedCount: 0, freshFoundCount: urlsToFetch.length, scannedPagesCount };
+      }
       scannedPagesCount++;
 
       // Kiểm tra trạng thái nguồn: nếu người dùng tắt nguồn giữa chừng thì dừng ngay
@@ -502,6 +509,10 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
     let attemptCount = 0;
 
     for (const url of urlsToFetch) {
+      if (signal?.aborted) {
+        this.logger.warn(`[Abort] Nguồn ${source.source_url} đã quá hạn xử lý, dừng xuất bản bài viết còn lại.`);
+        break;
+      }
       if (processedCount >= maxArticlesPerCycle) {
         break;
       }
